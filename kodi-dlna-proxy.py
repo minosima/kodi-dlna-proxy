@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Prototype DLNA proxy in front of Kodi, meant to run on konapi4 itself.
+"""Prototype DLNA proxy in front of Kodi, meant to run on the same host as Kodi.
 
 What it does
 ------------
-fidata sees this program as a separate DLNA server ("konapi4 Kodi Proxy").
+fidata sees this program as a separate DLNA server ("Kodi Proxy").
 Browse requests are relayed to Kodi on the same machine.  For stable
 lists (albums, artists, songs, ...) a large BrowseDirectChildren request
 is split into concurrent smaller requests and the DIDL-Lite results are
@@ -58,15 +58,21 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-KODI_UUID = '6a8b4948-0172-5e2b-0cc4-fe0178baff05'
-DEFAULT_UPSTREAM = ('http://192.168.1.64:2008/ContentDirectory/'
-                    + KODI_UUID + '/control.xml')
-PROXY_UUID = str(uuid.uuid5(uuid.NAMESPACE_DNS, 'konapi4-kodi-proxy'))
+DEFAULT_UPSTREAM = 'http://127.0.0.1:2008/ContentDirectory/control.xml'
+PROXY_UUID = str(uuid.uuid5(
+    uuid.NAMESPACE_DNS, f'kodi-dlna-proxy@{socket.gethostname()}'))
 CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-SERVER_ID = 'Linux UPnP/1.0 kodi-dlna-proxy/0.9.1'
+SERVER_ID = 'Linux UPnP/1.0 kodi-dlna-proxy/0.9.2'
+# v0.9.2: generic defaults for publication.  The upstream
+# fallback is localhost, Kodi is discovered by SSDP friendly
+# name, the proxy UUID is derived from the local hostname,
+# and the default server name is 'Kodi Proxy'.  Existing
+# installations can keep their identity with --name and the
+# settings page; changing the UUID makes clients rediscover
+# the proxy as a new server.
 # v0.9.1: eventing is OFF by default.  The device description
 # carries no eventSubURL and SUBSCRIBE is answered 404, so
 # neither fidata nor Kodi's own Platinum control point creates
@@ -114,7 +120,7 @@ SSDP_ALIVE_INTERVAL = 300
 EVENT_SUBSCRIPTION_TIMEOUT = 1800
 MAX_EVENT_SUBSCRIPTIONS = 512
 # Kodi media URLs are /<word>/<md5>/<name> (word is 3 chars on
-# konapi4); the bare /<md5>/<name> form is accepted too.
+# Kodi); the bare /<md5>/<name> form is accepted too.
 MEDIA_MD5_RE = re.compile(
     r'^/(?:[^/]{1,8}/)?([0-9a-fA-F]{32})(?:/|$)')
 MEDIA_URL_RE = re.compile(
@@ -251,7 +257,7 @@ def discover_kodi():
         friendly = find_text(root, 'friendlyName')
         if PROXY_UUID in udn:
             continue
-        if KODI_UUID not in udn and 'kodi' not in friendly.lower():
+        if 'kodi' not in friendly.lower():
             continue
         services = {}
         for service in root.iter():
@@ -2292,7 +2298,7 @@ def detect_advertise_ip(upstream_url):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8200)
-    parser.add_argument('--name', default='konapi4 Kodi Proxy')
+    parser.add_argument('--name', default='Kodi Proxy')
     parser.add_argument('--upstream-control', default=None,
                         help='Kodi ContentDirectory control URL '
                              '(default: SSDP discovery)')

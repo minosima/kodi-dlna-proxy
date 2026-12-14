@@ -26,7 +26,7 @@ service.repair で再起動後に全曲（約2万7千曲）分の BrowseMetadata
 ## 構成
 
 プロキシは Kodi と同じ Pi 上で動く Python スクリプト（標準ライブラリのみ、
-現在の版は v0.9.1）です。fidata からは「konapi4 Kodi Proxy」という別の DLNA サーバーとして
+現在の版は v0.9.2）です。fidata からは「Kodi Proxy」という別の DLNA サーバーとして
 見え、そちらを選んで使います。
 
 - 一覧取得（Browse）は fidata → プロキシ → Kodi と中継します
@@ -173,7 +173,7 @@ python3 kodi-dlna-proxy.py --rewrite-media-urls --split-playlists \
 起動ログに `media URL rewriting ON` と
 `listening on http://192.168.1.10:8200/` が出れば待ち受け開始です。
 
-fidata で「konapi4 Kodi Proxy」を選び、アルバム一覧を開いて表示速度、
+fidata で「Kodi Proxy」を選び、アルバム一覧を開いて表示速度、
 画像表示、キュー追加と再生、シークを確認します。ログに
 `media xxxxxxxx start` の行が出れば、再生がプロキシを通っています。
 
