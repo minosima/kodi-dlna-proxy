@@ -1,0 +1,15 @@
+[Unit]
+Description=Kodi DLNA front proxy (browse cache, split, on-demand warm)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=your-user
+WorkingDirectory=/home/your-user
+ExecStart=/usr/bin/python3 /home/your-user/kodi-dlna-proxy.py --rewrite-media-urls --split-playlists --cache-playlists --prefetch-pages 20 --cache-ttl 86400
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
