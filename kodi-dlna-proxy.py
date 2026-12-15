@@ -65,7 +65,10 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-SERVER_ID = 'Linux UPnP/1.0 kodi-dlna-proxy/0.9.3'
+SERVER_ID = 'Linux UPnP/1.0 kodi-dlna-proxy/0.9.4'
+# v0.9.4: restyle the settings page to match the owner's
+# Kodi playlist tool (dark teal panels, clearer buttons,
+# red delete buttons).
 # v0.9.3: persist the cache-recreation targets (the most
 # recently used containers, at most 32) in the cache directory
 # so they survive a proxy restart.  On a SystemUpdateID change
@@ -1920,15 +1923,30 @@ SETTINGS_PAGE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kodi DLNA Proxy 設定</title>
 <style>
-body{font-family:sans-serif;margin:1em auto;max-width:44em;padding:0 1em;line-height:1.6}
-h1{font-size:1.3em}h2{font-size:1.1em;margin-top:1.6em;border-bottom:1px solid #999}
-button{margin:.15em;padding:.3em .8em}input[type=text]{width:70%;padding:.3em}
+body{font-family:sans-serif;margin:1em auto;max-width:48em;padding:0 1em;
+line-height:1.6;background:#07151c;color:#e6f2f5}
+h1{font-size:1.5em;color:#35c4d8}h2{font-size:1.15em;margin-top:1.6em;
+color:#35c4d8;border:1px solid #1d5b6b;border-radius:.5em;
+padding:.7em .9em;background:#0a1f29}
+button{margin:.15em;padding:.45em .95em;border:1px solid #2b7f96;
+border-radius:.35em;background:#35505c;color:#fff;font-weight:bold;
+cursor:pointer}button:hover{background:#406574}
+button.primary{background:#0e7c86;border-color:#35c4d8}
+button.primary:hover{background:#1199a5}
+button.danger{background:#b00020;border-color:#e5484d;color:#fff}
+button.danger:hover{background:#c62828}
+input[type=text]{width:70%;padding:.45em;background:#0d2733;color:#e6f2f5;
+border:1px solid #2b7f96;border-radius:.35em}
+input[type=file]{color:#e6f2f5}
 .entry{display:flex;gap:.4em;align-items:center;margin:.3em 0}
 .entry input{flex:1}.crumb button{font-weight:bold}
-#picker div{margin:.25em 0}.note{color:#555;font-size:.9em}
+#picker div{margin:.35em 0;padding:.35em .5em;border:1px solid #1d5b6b;
+border-radius:.4em;background:#0a1f29}
+.note{color:#a9c6cf;font-size:.9em}
 img#iconPreview{max-width:96px;max-height:96px;vertical-align:middle}
-#msg{color:#06c;font-weight:bold}
-button.added{background:#2a7;color:#fff;font-weight:bold}
+#msg{color:#35c4d8;font-weight:bold}
+button.added{background:#0e7c86;border-color:#35c4d8;color:#fff;
+font-weight:bold}
 </style></head><body>
 <h1>Kodi DLNA Proxy 設定</h1>
 <p id="msg"></p>
@@ -1938,7 +1956,7 @@ button.added{background:#2a7;color:#fff;font-weight:bold}
 <p>アイコン: <img id="iconPreview" alt="">
 <input type="file" id="iconFile" accept="image/png,image/jpeg">
 <button onclick="uploadIcon()">アップロード</button>
-<button onclick="deleteIcon()">削除</button></p>
+<button class="danger" onclick="deleteIcon()">削除</button></p>
 <p class="note">PNG/JPEG、正方形推奨。fidataへの反映には、サーバーの再選択や
 fidataの再起動が必要な場合があります。</p>
 
@@ -1950,7 +1968,7 @@ fidataの再起動が必要な場合があります。</p>
 <p><label><input type="checkbox" id="showKodi">
 「Kodi」項目を表示する</label></p>
 <div id="entries"></div>
-<p><button onclick="save()">設定を保存</button></p>
+<p><button class="primary" onclick="save()">設定を保存</button></p>
 
 <h2>項目を追加（Kodiの階層から選ぶ）</h2>
 <p class="crumb" id="crumb"></p>
@@ -1980,6 +1998,7 @@ function renderEntries(){
     [['↑',()=>move(i,-1)],['↓',()=>move(i,1)],
      ['削除',()=>{entries.splice(i,1);renderEntries();}]].forEach(([t,f])=>{
       const b=document.createElement('button');b.textContent=t;b.onclick=f;
+      if(t==='削除')b.className='danger';
       d.appendChild(b);});
     $('entries').appendChild(d);
   });
