@@ -29,7 +29,7 @@ service.repair で再起動後に全曲（約2万7千曲）分の BrowseMetadata
 ## 構成
 
 プロキシは Kodi と同じ Pi 上で動く Python スクリプト（標準ライブラリのみ、
-現在の版は v0.9.2）です。fidata（DLNAクライアントアプリ） からは「Kodi Proxy」という別の DLNA サーバーとして
+現在の版は v0.9.2）です。fidataからは「Kodi Proxy」という別の DLNA サーバーとして
 見え、そちらを選んで使います。
 
 - 一覧取得（Browse）は fidata → プロキシ → Kodi と中継します
