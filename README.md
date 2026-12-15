@@ -149,7 +149,28 @@ pgrep -a -f kodi
 ss -ltnp | grep -i kodi
 ```
 
-## 手順
+## 最短手順
+
+前提は、Raspberry Pi の IP アドレスが固定されていること、Kodi が同じ
+Raspberry Pi 上で DLNA サーバーとして動いていることです。確認作業を
+省略する場合は、対象ファイルを保存してサービス化するだけで導入できます。
+
+```sh
+git clone https://github.com/minosima/kodi-dlna-proxy.git
+cp kodi-dlna-proxy/kodi-dlna-proxy.py ~/
+cp kodi-dlna-proxy/kodi-dlna-proxy.service ~/
+sed -i "s/your-user/$USER/g" ~/kodi-dlna-proxy.service
+sudo cp ~/kodi-dlna-proxy.service /etc/systemd/system/kodi-dlna-proxy.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now kodi-dlna-proxy
+```
+
+その後、fidata で「Kodi Proxy」を選んで使います。既存の保存キューは
+Kodi 宛 URL のままなので、プロキシ経由で作り直してください。
+サーバー名、アイコン、ルートメニューは、必要に応じて
+`http://【RaspberryPiの固定化したIPアドレス】:8200/settings` で設定します。
+
+## 詳細手順
 
 ### 1. スクリプトを置いて手動起動で確認する
 
