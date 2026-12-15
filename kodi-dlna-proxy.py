@@ -65,7 +65,12 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-SERVER_ID = 'Linux UPnP/1.0 kodi-dlna-proxy/0.9.2'
+SERVER_ID = 'Linux UPnP/1.0 kodi-dlna-proxy/0.9.3'
+# v0.9.3: persist the cache-recreation targets (the most
+# recently used containers, at most 32) in the cache directory
+# so they survive a proxy restart.  On a SystemUpdateID change
+# each target's first page plus its prefetch pages are recreated
+# in the background.
 # v0.9.2: generic defaults for publication.  The upstream
 # fallback is localhost, Kodi is discovered by SSDP friendly
 # name, the proxy UUID is derived from the local hostname,
@@ -507,6 +512,11 @@ class Proxy:
         self.prefetch_scheduled = set()
         self.prefetch_lock = threading.Lock()
         self.seen_containers = OrderedDict()
+        self.seen_containers_lock = threading.Lock()
+        self.seen_containers_dirty = False
+        self.seen_containers_path = (
+            os.path.join(args.cache_dir, 'seen-containers.json')
+            if args.cache_dir else None)
         self.advertise_ip = None
         self.url_map = {}
         self.url_map_lock = threading.Lock()
@@ -543,6 +553,9 @@ class Proxy:
         threading.Thread(target=self._event_subscription_saver,
                          daemon=True).start()
         self._load_config()
+        self._load_seen_containers()
+        threading.Thread(target=self._seen_containers_saver,
+                         daemon=True).start()
         if args.rewrite_media_urls:
             self._load_url_map()
             threading.Thread(target=self._url_map_saver,
@@ -1162,7 +1175,8 @@ class Proxy:
                             self.prefetch_queue.task_done()
                         except queue.Empty:
                             break
-                    seen = list(self.seen_containers.values())
+                    with self.seen_containers_lock:
+                        seen = list(self.seen_containers.values())
                     if seen:
                         log(f'recreating cache for {len(seen)} '
                             f'previously used containers')
@@ -1183,6 +1197,64 @@ class Proxy:
             except Exception as exc:
                 log(f'SystemUpdateID check failed: {exc}')
             time.sleep(self.args.update_check_interval)
+
+    def _remember_seen_container(self, args, object_id, flag, filter_,
+                                 count, sort):
+        seen_key = (object_id, flag, filter_, count, sort)
+        with self.seen_containers_lock:
+            self.seen_containers[seen_key] = dict(args)
+            self.seen_containers.move_to_end(seen_key)
+            while len(self.seen_containers) > 32:
+                self.seen_containers.popitem(last=False)
+            self.seen_containers_dirty = True
+
+    def _load_seen_containers(self):
+        if not self.seen_containers_path:
+            return
+        try:
+            with open(self.seen_containers_path, encoding='utf-8') as fh:
+                data = json.load(fh)
+            if isinstance(data, list):
+                for args in data[-32:]:
+                    if not isinstance(args, dict):
+                        continue
+                    try:
+                        count = int(args.get('RequestedCount') or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if count <= 0:
+                        continue
+                    seen_key = (args.get('ObjectID'),
+                                args.get('BrowseFlag'),
+                                args.get('Filter'), count,
+                                args.get('SortCriteria', ''))
+                    self.seen_containers[seen_key] = {
+                        str(k): str(v) for k, v in args.items()}
+            log(f'loaded {len(self.seen_containers)} '
+                f'cache-recreation targets')
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            log(f'could not load cache-recreation targets: {exc}')
+
+    def _seen_containers_saver(self):
+        while True:
+            time.sleep(2)
+            with self.seen_containers_lock:
+                if (not self.seen_containers_dirty
+                        or not self.seen_containers_path):
+                    continue
+                snapshot = list(self.seen_containers.values())
+                self.seen_containers_dirty = False
+            try:
+                os.makedirs(os.path.dirname(self.seen_containers_path),
+                            exist_ok=True)
+                tmp = self.seen_containers_path + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as fh:
+                    json.dump(snapshot, fh)
+                os.replace(tmp, self.seen_containers_path)
+            except Exception as exc:
+                log(f'could not save cache-recreation targets: {exc}')
 
     def _load_url_map(self):
         if not self.url_map_path:
@@ -1526,11 +1598,8 @@ class Proxy:
             entry['body'] = body
             if not prefetch:
                 if count > 0:
-                    seen_key = (object_id, flag, filter_, count, sort)
-                    self.seen_containers[seen_key] = dict(args)
-                    self.seen_containers.move_to_end(seen_key)
-                    while len(self.seen_containers) > 32:
-                        self.seen_containers.popitem(last=False)
+                    self._remember_seen_container(args, object_id, flag,
+                                                  filter_, count, sort)
                 self._schedule_prefetch(args)
             return body
         except Exception as exc:
