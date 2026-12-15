@@ -65,7 +65,9 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-SERVER_ID = 'Linux UPnP/1.0 kodi-dlna-proxy/0.9.4'
+SERVER_ID = 'Linux UPnP/1.0 kodi-dlna-proxy/0.9.5'
+# v0.9.5: settings page wording uses DLNA client app
+# (fidata etc.) instead of naming fidata alone.
 # v0.9.4: restyle the settings page to match the owner's
 # Kodi playlist tool (dark teal panels, clearer buttons,
 # red delete buttons).
@@ -1957,11 +1959,11 @@ font-weight:bold}
 <input type="file" id="iconFile" accept="image/png,image/jpeg">
 <button onclick="uploadIcon()">アップロード</button>
 <button class="danger" onclick="deleteIcon()">削除</button></p>
-<p class="note">PNG/JPEG、正方形推奨。fidataへの反映には、サーバーの再選択や
-fidataの再起動が必要な場合があります。</p>
+<p class="note">PNG/JPEG、正方形推奨。DLNAクライアントアプリ（fidata等）への反映には、サーバーの再選択や
+アプリの再起動が必要な場合があります。</p>
 
 <h2>ルートメニュー</h2>
-<p class="note">fidataでこのサーバーを開いたときに並ぶ項目です。
+<p class="note">DLNAクライアントアプリ（fidata等）でこのサーバーを開いたときに並ぶ項目です。
 空のときは従来通りKodiのルート（MUSIC/VIDEO）が表示されます。
 「Kodi」項目（従来のMUSIC/VIDEOへの入口）は下のチェックで
 表示できます。</p>
