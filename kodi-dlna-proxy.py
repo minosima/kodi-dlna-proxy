@@ -46,6 +46,7 @@ import queue
 import re
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -53,6 +54,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
+import io
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -65,7 +68,59 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-SERVER_ID = 'Linux UPnP/1.0 kodi-dlna-proxy/0.9.5'
+VERSION = '0.12.2'
+SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.12.2: advertised address no longer derives from a
+# loopback upstream fallback at cold boot (host LAN address
+# fallback, plus retry/re-announce if still loopback).
+# v0.12.1: addon icon fallback chain (thumbnail, then
+# special://home/addons/<id>/icon.png; PrepareDownload, then
+# /image/) with failure logging; addon list limited to
+# xbmc.python.* / xbmc.addon.* types.
+# v0.12.0: addon execution moved to its own tab with icons
+# and execute button under each icon; system shutdown tab
+# with remote-inoperable warning and confirmation.
+# v0.11.2: fix Addons.GetAddons properties ('type' is not a
+# valid field; real Kodi rejected it with Invalid params).
+# v0.11.1: Kodi JSON-RPC basic-auth credentials in settings
+# (password never returned to the page; config file 0600).
+# v0.11.0: cache tab renamed to proxy cache settings;
+# Kodi addon list/register (max 3)/execute via JSON-RPC.
+# v0.10.9: smart-playlist viewer (parsed summary, raw .xsp,
+# .tbn preview) from the Kodi-side playlist list; read-only.
+# v0.10.8: KODI tool tab layout rebuilt with scoped CSS
+# (section cards, label-above-input grids); removed the
+# unused fallback address string.
+# v0.10.7: Kodi restart progress in red under the button,
+# last 3 restart durations kept in config and shown.
+# v0.10.6: Kodi restart wait shown with elapsed seconds;
+# completion check extended to about 3 minutes.
+# v0.10.5: Kodi restart button via the systemd user unit
+# kodi.service only (never launches Kodi directly, so no
+# double start; unavailable where that unit does not exist).
+# v0.10.4: IPv6 listener shares the handler-thread cap;
+# IPv6 SSDP pinned to the advertised address's interface.
+# v0.10.3: maintenance tab (IPv6 switch moved there,
+# proxy restart button, Kodi image-cache deletion).
+# v0.10.2: optional IPv6 HTTP listener and SSDP
+# advertisement, toggled in settings (restart required).
+# v0.10.1: playlist list groups xsp/tbn as one set with
+# xsp/tbn/both delete buttons; drag-and-drop individual
+# restore for xsp only, tbn only, or both.
+# v0.10.0: playlist save defaults to the smart dummy
+# folder; Kodi-side playlist list/delete and zip
+# backup/restore under the playlist folder only.
+# v0.9.9: load settings before KODI-tool initialisation and
+# show script errors on the page instead of stalling silently.
+# v0.9.8: settings pickers load lazily/sequentially with
+# fetch timeouts and visible errors, instead of two concurrent
+# root browses at page load.
+# v0.9.7: KODI tool tab ported from KODI_Tools; creates
+# smart playlist .xsp/.tbn and saves them under the Kodi
+# playlist folder only, with overwrite confirmation/backup.
+# v0.9.6: settings tabs; cache recreation can pin up to
+# 3 lists (up to 50 prefetch pages) plus automatic lists
+# (up to 32, page count adjustable in the WebUI).
 # v0.9.5: settings page wording uses DLNA client app
 # (fidata etc.) instead of naming fidata alone.
 # v0.9.4: restyle the settings page to match the owner's
@@ -535,8 +590,19 @@ class Proxy:
         self.config_path = args.config
         self.config_lock = threading.Lock()
         self.config = {'name': '', 'icon_file': '', 'entries': [],
-                       'show_kodi_entry': False}
+                       'show_kodi_entry': False,
+                       'pinned_entries': [], 'pinned_pages': None,
+                       'auto_max': None, 'auto_pages': None,
+                       'playlist_dir': '~/.kodi/userdata/playlists/music',
+                       'ipv6_enabled': False,
+                       'kodi_restart_history': [],
+                       'registered_addons': [],
+                       'kodi_jsonrpc_port': 8080,
+                       'kodi_jsonrpc_username': '',
+                       'kodi_jsonrpc_password': ''}
         self.ssdp = None
+        self.kodi_restart_lock = threading.Lock()
+        self.kodi_restart_state = {'running': False}
         self.expand_cache = {}
         self.event_subscriptions = {}
         self.event_subscriptions_lock = threading.Lock()
@@ -595,6 +661,10 @@ class Proxy:
         with open(tmp, 'w', encoding='utf-8') as fh:
             json.dump(self.config, fh, ensure_ascii=False, indent=1)
         os.replace(tmp, self.config_path)
+        try:
+            os.chmod(self.config_path, 0o600)
+        except OSError:
+            pass
 
     def server_name(self):
         return self.config.get('name') or self.args.name
@@ -603,6 +673,18 @@ class Proxy:
         entries = self.config.get('entries') or []
         return [e for e in entries
                 if isinstance(e, dict) and e.get('object_id')]
+
+    def pinned_entries(self):
+        entries = self.config.get('pinned_entries') or []
+        return [e for e in entries
+                if isinstance(e, dict) and e.get('object_id')][:3]
+
+    def cache_setting(self, key, default, low, high):
+        try:
+            value = int(self.config.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        return max(low, min(high, value))
 
     def icon_path(self):
         name = self.config.get('icon_file') or ''
@@ -660,6 +742,585 @@ class Proxy:
         log('settings: icon deleted')
         self._announce()
 
+    def playlist_base(self):
+        return os.path.realpath(os.path.expanduser(
+            self.config.get('playlist_dir')
+            or '~/.kodi/userdata/playlists/music'))
+
+    def kodi_userdata_dir(self):
+        """Kodi userdata directory, derived from playlist_dir.
+
+        Only the standard .../.kodi/userdata/playlists/music shape
+        is trusted for derivation; anything else falls back to
+        ~/.kodi/userdata, so the image-cache deletion below can
+        never be pointed at an arbitrary directory by config.
+        """
+        playlist = os.path.realpath(os.path.expanduser(
+            self.config.get('playlist_dir')
+            or '~/.kodi/userdata/playlists/music'))
+        userdata = os.path.dirname(os.path.dirname(playlist))
+        if (os.path.basename(playlist) == 'music'
+                and os.path.basename(os.path.dirname(playlist))
+                == 'playlists'
+                and os.path.basename(userdata) == 'userdata'
+                and os.path.basename(os.path.dirname(userdata))
+                == '.kodi'):
+            return userdata
+        return os.path.realpath(os.path.expanduser('~/.kodi/userdata'))
+
+    def clear_kodi_image_cache(self):
+        """Delete Kodi's cached artwork (Thumbnails + Textures DB).
+
+        Kodi and this proxy run on the same host as the same user,
+        so this is the same deletion the owner would do from a
+        terminal: everything under userdata/Thumbnails and the
+        userdata/Database/Textures*.db files (with their sqlite
+        side files).  Kodi regenerates artwork on demand, so the
+        first display after deletion is slower.  Kodi may still
+        hold the deleted database open in memory, so a Kodi
+        restart is needed for the change to be fully reflected.
+        The proxy Browse cache is cleared too, so stale art URLs
+        are not served from it.
+        """
+        userdata = self.kodi_userdata_dir()
+        deleted_files = 0
+        deleted_bytes = 0
+        errors = 0
+
+        def remove_file(path):
+            nonlocal deleted_files, deleted_bytes, errors
+            try:
+                size = os.path.getsize(path)
+                os.remove(path)
+                deleted_files += 1
+                deleted_bytes += size
+            except OSError:
+                errors += 1
+
+        thumbnails = os.path.join(userdata, 'Thumbnails')
+        if os.path.isdir(thumbnails) and not os.path.islink(thumbnails):
+            for root, dirs, names in os.walk(thumbnails,
+                                              topdown=False):
+                for name in names:
+                    remove_file(os.path.join(root, name))
+                for name in dirs:
+                    path = os.path.join(root, name)
+                    try:
+                        if os.path.islink(path):
+                            remove_file(path)
+                        else:
+                            os.rmdir(path)
+                    except OSError:
+                        pass
+        database = os.path.join(userdata, 'Database')
+        texture_db = re.compile(
+            r'^Textures\d*\.db(-wal|-shm|-journal)?$')
+        if os.path.isdir(database) and not os.path.islink(database):
+            for name in sorted(os.listdir(database)):
+                if texture_db.match(name):
+                    remove_file(os.path.join(database, name))
+        self.cache.clear()
+        self.expand_cache.clear()
+        log(f'settings: Kodi image cache cleared '
+            f'files={deleted_files} bytes={deleted_bytes} '
+            f'errors={errors}')
+        return {'deleted_files': deleted_files,
+                'deleted_bytes': deleted_bytes,
+                'errors': errors}
+
+    def schedule_restart(self):
+        """Restart this process in place (same PID, same args).
+
+        exec replaces the process image, so it works both under
+        systemd (no sudo or unit control needed) and when started
+        by hand.  Listening sockets are non-inheritable and close
+        on exec, so the new image can bind the same ports.
+        """
+        def restart():
+            time.sleep(0.5)
+            log('settings: restarting proxy')
+            try:
+                os.execv(sys.executable,
+                         [sys.executable,
+                          os.path.abspath(sys.argv[0])]
+                         + sys.argv[1:])
+            except OSError as exc:
+                log(f'settings: proxy restart failed: {exc}')
+        threading.Thread(target=restart, daemon=True).start()
+
+    def _user_systemctl_env(self):
+        """Environment for `systemctl --user` from a system service.
+
+        This proxy runs as a system service, so it has no
+        XDG_RUNTIME_DIR / session bus of its own; point systemctl
+        at the runtime directory of the user it runs as, which is
+        the same user Kodi's user service runs under.
+        """
+        env = dict(os.environ)
+        runtime = f'/run/user/{os.getuid()}'
+        if os.path.isdir(runtime):
+            env.setdefault('XDG_RUNTIME_DIR', runtime)
+            bus = os.path.join(runtime, 'bus')
+            if os.path.exists(bus):
+                env.setdefault('DBUS_SESSION_BUS_ADDRESS',
+                               f'unix:path={bus}')
+        return env
+
+    def kodi_service_status(self):
+        """Status of the Kodi user service, if this host has one.
+
+        Kodi is only ever restarted through its systemd user unit
+        (kodi.service), never by launching a kodi process from
+        here: systemd owns the single instance, so a restart
+        cannot double-start Kodi.  Hosts without that unit simply
+        report it as not found, and Kodi must be restarted by
+        whatever method that environment uses.
+        """
+        try:
+            result = subprocess.run(
+                ['systemctl', '--user', 'show', 'kodi.service',
+                 '--property=LoadState,ActiveState,MainPID'],
+                capture_output=True, text=True, timeout=10,
+                env=self._user_systemctl_env())
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {'found': False, 'error': str(exc),
+                    'restart': self.kodi_restart_state,
+                    'history': self.kodi_restart_history()}
+        props = {}
+        for line in result.stdout.splitlines():
+            if '=' in line:
+                key, value = line.split('=', 1)
+                props[key] = value
+        return {'found': props.get('LoadState') == 'loaded',
+                'active_state': props.get('ActiveState', ''),
+                'main_pid': props.get('MainPID', ''),
+                'restart': self.kodi_restart_state,
+                    'history': self.kodi_restart_history()}
+
+    def kodi_restart_history(self):
+        history = self.config.get('kodi_restart_history') or []
+        return [int(v) for v in history
+                if isinstance(v, (int, float))][:3]
+
+    def schedule_kodi_restart(self):
+        """Restart Kodi via its user unit; False if unavailable."""
+        status = self.kodi_service_status()
+        if not status['found']:
+            return False
+        if not self.kodi_restart_lock.acquire(blocking=False):
+            return True  # already restarting; not an error
+        self.kodi_restart_state = {
+            'running': True, 'started': time.time(),
+            'main_pid_before': status.get('main_pid', '')}
+
+        def restart():
+            try:
+                result = subprocess.run(
+                    ['systemctl', '--user', 'restart', 'kodi.service'],
+                    capture_output=True, text=True, timeout=300,
+                    env=self._user_systemctl_env())
+                error = (result.stderr or '').strip()[:500]
+                finished = time.time()
+                duration = round(
+                    finished - self.kodi_restart_state['started'])
+                self.kodi_restart_state = {
+                    'running': False, 'finished': finished,
+                    'duration': duration,
+                    'returncode': result.returncode,
+                    'error': error if result.returncode else ''}
+                if result.returncode == 0:
+                    with self.config_lock:
+                        history = [duration] + \
+                            self.kodi_restart_history()
+                        self.config['kodi_restart_history'] = \
+                            history[:3]
+                        self._save_config()
+                log(f'settings: Kodi restart via user service '
+                    f'rc={result.returncode}')
+            except Exception as exc:
+                self.kodi_restart_state = {
+                    'running': False, 'finished': time.time(),
+                    'returncode': None, 'error': str(exc)}
+                log(f'settings: Kodi restart failed: {exc}')
+            finally:
+                self.kodi_restart_lock.release()
+        threading.Thread(target=restart, daemon=True).start()
+        return True
+
+    def registered_addons(self):
+        addons = self.config.get('registered_addons') or []
+        result = []
+        for addon in addons:
+            if isinstance(addon, dict) and addon.get('addonid'):
+                result.append({
+                    'addonid': str(addon['addonid'])[:128],
+                    'name': str(addon.get('name')
+                                or addon['addonid'])[:128]})
+        return result[:3]
+
+    def kodi_auth_headers(self):
+        username = str(self.config.get('kodi_jsonrpc_username')
+                       or '')
+        if not username:
+            return {}
+        password = str(self.config.get(
+            'kodi_jsonrpc_password') or '')
+        token = base64.b64encode(
+            f'{username}:{password}'.encode('utf-8')
+        ).decode('ascii')
+        return {'Authorization': f'Basic {token}'}
+
+    def kodi_base_url(self):
+        host = urllib.parse.urlparse(
+            self.upstream.cd_control).hostname or '127.0.0.1'
+        try:
+            port = int(self.config.get('kodi_jsonrpc_port') or 8080)
+        except (TypeError, ValueError):
+            port = 8080
+        host_part = f'[{host}]' if ':' in host else host
+        return f'http://{host_part}:{port}'
+
+    def kodi_jsonrpc(self, method, params):
+        url = self.kodi_base_url() + '/jsonrpc'
+        body = json.dumps({'jsonrpc': '2.0', 'method': method,
+                           'params': params, 'id': 1}).encode('utf-8')
+        headers = {'Content-Type': 'application/json',
+                   **self.kodi_auth_headers()}
+        request = urllib.request.Request(
+            url, data=body, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=15) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise ValueError(
+                    'KodiのWebサーバー認証に失敗しました。'
+                    'ユーザー名とパスワードを確認してください')
+            raise ValueError(f'Kodi JSON-RPC HTTP {exc.code}')
+        except OSError as exc:
+            raise ValueError(
+                'KodiのJSON-RPC（Webサーバー）に接続できません。'
+                f'Kodi側でWebサーバーが有効か確認してください: {exc}')
+        if data.get('error'):
+            raise ValueError(
+                f"Kodi JSON-RPC error: {data['error']}")
+        return data.get('result')
+
+    def list_kodi_addons(self):
+        result = self.kodi_jsonrpc('Addons.GetAddons', {
+            'enabled': True,
+            'properties': ['name', 'version', 'enabled', 'thumbnail']}) or {}
+        excluded = ('service', 'skin', 'repository', 'metadata',
+                    'module', 'library', 'subtitle', 'lyrics',
+                    'context', 'resource', 'pvr', 'weather',
+                    'screensaver', 'visualization', 'webinterface')
+        addons = []
+        for addon in result.get('addons') or []:
+            addon_type = str(addon.get('type') or '')
+            if not (addon_type.startswith('xbmc.python.')
+                    or addon_type.startswith('xbmc.addon.')):
+                continue
+            if any(word in addon_type for word in excluded):
+                continue
+            addons.append({
+                'addonid': str(addon.get('addonid') or ''),
+                'name': str(addon.get('name')
+                            or addon.get('addonid') or ''),
+                'type': addon_type,
+                'version': str(addon.get('version') or '')})
+        return sorted(addons, key=lambda a: a['name'].lower())
+
+    def register_addons(self, data):
+        addons = []
+        for addon in (data.get('addons') or [])[:3]:
+            if not isinstance(addon, dict):
+                continue
+            addonid = str(addon.get('addonid') or '').strip()
+            if not re.fullmatch(r'[A-Za-z0-9._-]+', addonid):
+                continue
+            if any(a['addonid'] == addonid for a in addons):
+                continue
+            addons.append({
+                'addonid': addonid,
+                'name': str(addon.get('name') or addonid)[:128]})
+        with self.config_lock:
+            self.config['registered_addons'] = addons
+            self._save_config()
+        log(f'settings: registered {len(addons)} Kodi addons')
+        return {'registered': addons}
+
+    def execute_kodi_addon(self, addonid):
+        if addonid not in [a['addonid']
+                           for a in self.registered_addons()]:
+            raise ValueError('登録されていないアドオンです')
+        self.kodi_jsonrpc('Addons.ExecuteAddon',
+                          {'addonid': addonid, 'wait': False})
+        log(f'settings: executed Kodi addon {addonid}')
+        return {'executed': addonid}
+
+    def save_kodi_credentials(self, data):
+        username = str(data.get('username') or '').strip()[:128]
+        with self.config_lock:
+            self.config['kodi_jsonrpc_username'] = username
+            if data.get('clear_password'):
+                self.config['kodi_jsonrpc_password'] = ''
+            elif data.get('password'):
+                self.config['kodi_jsonrpc_password'] = str(
+                    data['password'])[:256]
+            if not username:
+                self.config['kodi_jsonrpc_password'] = ''
+            try:
+                port = int(data.get('port') or 8080)
+            except (TypeError, ValueError):
+                port = 8080
+            self.config['kodi_jsonrpc_port'] = max(
+                1, min(65535, port))
+            self._save_config()
+        log('settings: Kodi JSON-RPC credentials updated')
+        return {'username': username,
+                'has_password': bool(
+                    self.config.get('kodi_jsonrpc_password')),
+                'port': self.config['kodi_jsonrpc_port']}
+
+    def addon_icon(self, addonid):
+        if not re.fullmatch(r'[A-Za-z0-9._-]+', addonid or ''):
+            raise ValueError('invalid addon id')
+        candidates = []
+        try:
+            result = self.kodi_jsonrpc('Addons.GetAddonDetails', {
+                'addonid': addonid,
+                'properties': ['thumbnail']}) or {}
+            thumbnail = ((result.get('addon') or {})
+                         .get('thumbnail') or '')
+            if thumbnail:
+                candidates.append(thumbnail)
+            else:
+                log(f'addon icon {addonid}: thumbnail empty')
+        except Exception as exc:
+            log(f'addon icon {addonid}: details failed: {exc}')
+        candidates.append(
+            f'special://home/addons/{addonid}/icon.png')
+        errors = []
+        for candidate in candidates:
+            urls = []
+            try:
+                prepared = self.kodi_jsonrpc(
+                    'Files.PrepareDownload',
+                    {'path': candidate}) or {}
+                path = ((prepared.get('details') or {})
+                        .get('path') or '')
+                if path:
+                    urls.append(path if path.startswith('http')
+                                else self.kodi_base_url() + path)
+            except Exception as exc:
+                errors.append(f'prepare {candidate}: {exc}')
+            urls.append(self.kodi_base_url() + '/image/'
+                        + urllib.parse.quote(candidate, safe=''))
+            for url in urls:
+                try:
+                    request = urllib.request.Request(
+                        url, headers=self.kodi_auth_headers())
+                    with urllib.request.urlopen(
+                            request, timeout=15) as resp:
+                        data = resp.read(5 * 1024 * 1024 + 1)
+                        content_type = \
+                            resp.headers.get_content_type()
+                    if data and len(data) <= 5 * 1024 * 1024:
+                        return data, content_type
+                    errors.append(f'{url}: empty/too large')
+                except Exception as exc:
+                    errors.append(f'{url}: {exc}')
+        log(f'addon icon {addonid} failed: '
+            + ' / '.join(errors))
+        raise ValueError('icon unavailable')
+
+    def shutdown_system(self):
+        log('settings: system shutdown requested')
+        errors = []
+        for command in (['systemctl', 'poweroff'],
+                        ['sudo', '-n', 'systemctl', 'poweroff'],
+                        ['sudo', '-n', 'shutdown', '-h', 'now']):
+            try:
+                proc = subprocess.run(
+                    command, capture_output=True, text=True,
+                    timeout=15)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"{' '.join(command)}: {exc}")
+                continue
+            if proc.returncode == 0:
+                log(f'settings: shutdown started via '
+                    f"{' '.join(command)}")
+                return {'shutdown': True}
+            errors.append(
+                f"{' '.join(command)}: "
+                f"{(proc.stderr or proc.stdout).strip()}")
+        raise ValueError(
+            'シャットダウンを実行できませんでした（権限不足の'
+            '可能性があります）: ' + ' / '.join(errors))
+
+    def playlist_files(self):
+        base = self.playlist_base()
+        files = []
+        for root, _dirs, names in os.walk(base):
+            for name in sorted(names):
+                if not name.lower().endswith(('.xsp', '.tbn')):
+                    continue
+                path = os.path.join(root, name)
+                files.append({
+                    'path': os.path.relpath(path, base),
+                    'size': os.path.getsize(path),
+                })
+        return sorted(files, key=lambda item: item['path'])
+
+    def view_playlist_file(self, relative):
+        base = self.playlist_base()
+        path = os.path.realpath(os.path.join(base, relative))
+        if (not path.startswith(base + os.sep)
+                or not path.lower().endswith('.xsp')
+                or not os.path.isfile(path)):
+            raise ValueError('invalid playlist file')
+        if os.path.getsize(path) > 1024 * 1024:
+            raise ValueError('xsp too large')
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            content = fh.read()
+        result = {'path': os.path.relpath(path, base),
+                  'content': content}
+        tbn_path = path[:-4] + '.tbn'
+        if os.path.isfile(tbn_path) and \
+                os.path.getsize(tbn_path) <= 5 * 1024 * 1024:
+            with open(tbn_path, 'rb') as fh:
+                data = fh.read()
+            dims = image_dimensions(data)
+            if dims:
+                result['tbn_mime'] = dims[0]
+                result['tbn_base64'] = base64.b64encode(
+                    data).decode('ascii')
+        return result
+
+    def delete_playlist_file(self, relative):
+        base = self.playlist_base()
+        path = os.path.realpath(os.path.join(base, relative))
+        if (not path.startswith(base + os.sep)
+                or not path.lower().endswith(('.xsp', '.tbn'))
+                or not os.path.isfile(path)):
+            raise ValueError('invalid playlist file')
+        os.remove(path)
+        log(f'settings: deleted playlist file '
+            f'{os.path.relpath(path, base)}')
+        return {'deleted': os.path.relpath(path, base)}
+
+    def playlist_backup_zip(self):
+        base = self.playlist_base()
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for item in self.playlist_files():
+                archive.write(os.path.join(base, item['path']),
+                              item['path'])
+        return buffer.getvalue()
+
+    def restore_playlist_zip(self, data):
+        if len(data) > 100 * 1024 * 1024:
+            raise ValueError('zip too large')
+        base = self.playlist_base()
+        restored = []
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for info in archive.infolist():
+                name = info.filename.replace('\\', '/').strip('/')
+                parts = [part for part in name.split('/') if part]
+                if (info.is_dir() or not parts
+                        or any(part in ('.', '..') for part in parts)
+                        or not name.lower().endswith(('.xsp', '.tbn'))):
+                    continue
+                if info.file_size > 10 * 1024 * 1024:
+                    raise ValueError('file in zip too large')
+                dest = os.path.realpath(os.path.join(base, *parts))
+                if not dest.startswith(base + os.sep):
+                    raise ValueError('destination outside playlist folder')
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                content = archive.read(info)
+                tmp = dest + '.tmp'
+                with open(tmp, 'wb') as fh:
+                    fh.write(content)
+                os.replace(tmp, dest)
+                restored.append(os.path.relpath(dest, base))
+        log(f'settings: restored {len(restored)} playlist files')
+        return {'restored': restored}
+
+    def restore_playlist_files(self, data):
+        subfolder = str(data.get('subfolder') or 'smart').strip().strip('/')
+        parts = [part for part in subfolder.split('/') if part]
+        if any(part in ('.', '..') for part in parts):
+            raise ValueError('invalid subfolder')
+        base = self.playlist_base()
+        dest_dir = os.path.realpath(os.path.join(base, *parts))
+        if dest_dir != base and not dest_dir.startswith(base + os.sep):
+            raise ValueError('destination outside playlist folder')
+        os.makedirs(dest_dir, exist_ok=True)
+        restored = []
+        for item in (data.get('files') or [])[:20]:
+            name = os.path.basename(str(item.get('name') or ''))
+            if not name.lower().endswith(('.xsp', '.tbn')):
+                continue
+            content = base64.b64decode(item.get('base64') or '',
+                                       validate=True)
+            if len(content) > 10 * 1024 * 1024:
+                raise ValueError('file too large')
+            dest = os.path.join(dest_dir, name)
+            tmp = dest + '.tmp'
+            with open(tmp, 'wb') as fh:
+                fh.write(content)
+            os.replace(tmp, dest)
+            restored.append(os.path.relpath(dest, base))
+        log(f'settings: restored {len(restored)} playlist files '
+            f'by drag-and-drop')
+        return {'restored': restored}
+
+    def save_playlist(self, data):
+        name = str(data.get('name') or '').strip()
+        if (not name or name in ('.', '..') or '/' in name
+                or '\\' in name or '\x00' in name):
+            raise ValueError('invalid playlist name')
+        subfolder = str(data.get('subfolder') or '').strip().strip('/')
+        parts = [part for part in subfolder.split('/') if part]
+        if any(part in ('.', '..') for part in parts):
+            raise ValueError('invalid subfolder')
+        xsp = str(data.get('xsp') or '')
+        if '<smartplaylist' not in xsp or len(xsp) > 1024 * 1024:
+            raise ValueError('invalid xsp')
+        tbn = None
+        if data.get('tbn_base64'):
+            tbn = base64.b64decode(data['tbn_base64'], validate=True)
+            if len(tbn) > 10 * 1024 * 1024:
+                raise ValueError('tbn too large')
+        base = os.path.realpath(os.path.expanduser(
+            self.config.get('playlist_dir')
+            or '~/.kodi/userdata/playlists/music'))
+        dest_dir = os.path.realpath(os.path.join(base, *parts))
+        if dest_dir != base and not dest_dir.startswith(base + os.sep):
+            raise ValueError('destination outside playlist folder')
+        os.makedirs(dest_dir, exist_ok=True)
+        targets = [(os.path.join(dest_dir, name + '.xsp'),
+                    xsp.encode('utf-8'))]
+        if tbn is not None:
+            targets.append((os.path.join(dest_dir, name + '.tbn'), tbn))
+        existing = [os.path.basename(path) for path, _ in targets
+                    if os.path.exists(path)]
+        if existing and not data.get('overwrite'):
+            return {'exists': existing}
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        for path, content in targets:
+            if os.path.exists(path):
+                backup = f'{path}.bak-{stamp}'
+                with open(path, 'rb') as src, open(backup, 'wb') as dst:
+                    dst.write(src.read())
+            tmp = path + '.tmp'
+            with open(tmp, 'wb') as fh:
+                fh.write(content)
+            os.replace(tmp, path)
+        log(f'settings: saved playlist files '
+            f'{[os.path.basename(path) for path, _ in targets]}')
+        return {'saved': [os.path.basename(path) for path, _ in targets]}
+
     def update_config(self, data):
         name = str(data.get('name') or '').strip()[:64]
         entries = []
@@ -677,11 +1338,36 @@ class Proxy:
                 'child_count': entry.get('child_count'),
                 'expand': bool(entry.get('expand')),
             })
+        pinned = []
+        for entry in (data.get('pinned_entries') or [])[:3]:
+            if not isinstance(entry, dict):
+                continue
+            object_id = str(entry.get('object_id') or '').strip()
+            if not object_id or object_id == '0':
+                continue
+            if any(e['object_id'] == object_id for e in pinned):
+                continue
+            pinned.append({
+                'name': str(entry.get('name') or '').strip()[:128]
+                        or 'Entry',
+                'object_id': object_id,
+            })
+        def clamp(key, default, low, high):
+            try:
+                value = int(data.get(key, default))
+            except (TypeError, ValueError):
+                value = default
+            return max(low, min(high, value))
         with self.config_lock:
             self.config['name'] = name
+            self.config['pinned_entries'] = pinned
+            self.config['pinned_pages'] = clamp('pinned_pages', 20, 0, 50)
+            self.config['auto_max'] = clamp('auto_max', 32, 0, 32)
+            self.config['auto_pages'] = clamp('auto_pages', 20, 0, 50)
             self.config['entries'] = entries
             self.config['show_kodi_entry'] = bool(
                 data.get('show_kodi_entry'))
+            self.config['ipv6_enabled'] = bool(data.get('ipv6_enabled'))
             self._save_config()
         log(f'settings: saved name={name!r} entries={len(entries)}')
         self._announce()
@@ -1182,12 +1868,34 @@ class Proxy:
                             break
                     with self.seen_containers_lock:
                         seen = list(self.seen_containers.values())
-                    if seen:
-                        log(f'recreating cache for {len(seen)} '
-                            f'previously used containers')
-                    for seen_args in seen:
+                    pinned = self.pinned_entries()
+                    pinned_ids = {e['object_id'] for e in pinned}
+                    auto_max = self.cache_setting('auto_max', 32, 0, 32)
+                    jobs = []
+                    for entry in pinned:
+                        jobs.append(({
+                            'ObjectID': entry['object_id'],
+                            'BrowseFlag': 'BrowseDirectChildren',
+                            'Filter': '*', 'StartingIndex': '0',
+                            'RequestedCount': '150', 'SortCriteria': '',
+                        }, self.cache_setting('pinned_pages',
+                                             self.args.prefetch_pages,
+                                             0, 50)))
+                    auto = [a for a in seen
+                            if a.get('ObjectID') not in pinned_ids]
+                    for seen_args in auto[-auto_max:] if auto_max else []:
                         recreate_args = dict(seen_args)
                         recreate_args['StartingIndex'] = '0'
+                        jobs.append((recreate_args,
+                                     self.cache_setting(
+                                         'auto_pages',
+                                         self.args.prefetch_pages,
+                                         0, 50)))
+                    if jobs:
+                        log(f'recreating cache for {len(jobs)} containers '
+                            f'(pinned={len(pinned)} '
+                            f'auto={len(jobs) - len(pinned)})')
+                    for recreate_args, pages in jobs:
                         key = (recreate_args.get('ObjectID'),
                                recreate_args.get('BrowseFlag'),
                                recreate_args.get('Filter'), 0,
@@ -1198,7 +1906,8 @@ class Proxy:
                             if key in self.prefetch_scheduled:
                                 continue
                             self.prefetch_scheduled.add(key)
-                        self.prefetch_queue.put((key, recreate_args, True))
+                        self.prefetch_queue.put(
+                            (key, recreate_args, True, pages))
             except Exception as exc:
                 log(f'SystemUpdateID check failed: {exc}')
             time.sleep(self.args.update_check_interval)
@@ -1209,7 +1918,7 @@ class Proxy:
         with self.seen_containers_lock:
             self.seen_containers[seen_key] = dict(args)
             self.seen_containers.move_to_end(seen_key)
-            while len(self.seen_containers) > 32:
+            while len(self.seen_containers) > self.cache_setting('auto_max', 32, 0, 32):
                 self.seen_containers.popitem(last=False)
             self.seen_containers_dirty = True
 
@@ -1615,8 +2324,16 @@ class Proxy:
                 self.inflight.pop(key, None)
             entry['event'].set()
 
-    def _schedule_prefetch(self, args):
-        pages = self.args.prefetch_pages
+    def _schedule_prefetch(self, args, pages=None):
+        if pages is None:
+            pinned_ids = {e['object_id'] for e in self.pinned_entries()}
+            if (args.get('ObjectID') in pinned_ids
+                    and self.config.get('pinned_pages') is not None):
+                pages = self.cache_setting('pinned_pages', 20, 0, 50)
+            elif self.config.get('auto_pages') is not None:
+                pages = self.cache_setting('auto_pages', 20, 0, 50)
+            else:
+                pages = self.args.prefetch_pages
         if pages <= 0:
             return
         object_id = args.get('ObjectID', '0')
@@ -1639,15 +2356,15 @@ class Proxy:
                 if key in self.prefetch_scheduled:
                     continue
                 self.prefetch_scheduled.add(key)
-            self.prefetch_queue.put((key, next_args, False))
+            self.prefetch_queue.put((key, next_args, False, None))
 
     def _prefetch_worker(self):
         while True:
-            key, args, recreate = self.prefetch_queue.get()
+            key, args, recreate, pages = self.prefetch_queue.get()
             try:
                 self.handle_browse(args, prefetch=True)
                 if recreate:
-                    self._schedule_prefetch(args)
+                    self._schedule_prefetch(args, pages=pages)
             except Exception as exc:
                 log(f'prefetch failed: {exc}')
             finally:
@@ -1906,6 +2623,124 @@ class SsdpResponder(threading.Thread):
                     pass
 
 
+def ipv6_interface_index(address):
+    """Interface index owning an IPv6 address, or 0 if unknown.
+
+    Read from /proc/net/if_inet6 (Linux).  Pinning SSDP to the
+    interface that owns the advertised address keeps the ff02::c
+    group join and alive announcements on the LAN interface,
+    instead of leaving the choice to the kernel on a host that
+    also has Docker/Tailscale interfaces.
+    """
+    try:
+        wanted = socket.inet_pton(socket.AF_INET6, address).hex()
+        with open('/proc/net/if_inet6', encoding='ascii') as fh:
+            for line in fh:
+                fields = line.split()
+                if len(fields) >= 2 and fields[0] == wanted:
+                    return int(fields[1], 16)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+class SsdpResponder6(threading.Thread):
+    """IPv6 SSDP responder (ff02::c), used only when enabled."""
+
+    def __init__(self, advertise_ip6, port, name):
+        super().__init__(daemon=True)
+        self.advertise_ip6 = advertise_ip6
+        self.ifindex = ipv6_interface_index(advertise_ip6)
+        self.port = port
+        self.name = name
+        self.location = f'http://[{advertise_ip6}]:{port}/description.xml'
+        self.targets = ['upnp:rootdevice', f'uuid:{PROXY_UUID}', MS_TYPE]
+        self.sock = None
+        self.last_notify = 0.0
+
+    def usn(self, target):
+        if target == f'uuid:{PROXY_UUID}':
+            return target
+        return f'uuid:{PROXY_UUID}::{target}'
+
+    def notify(self, nts):
+        if self.sock is None:
+            return
+        for target in self.targets:
+            msg = ('NOTIFY * HTTP/1.1\r\n'
+                   'HOST: [ff02::c]:1900\r\n'
+                   f'NT: {target}\r\n'
+                   f'NTS: {nts}\r\n'
+                   f'USN: {self.usn(target)}\r\n'
+                   f'LOCATION: {self.location}\r\n'
+                   f'CACHE-CONTROL: max-age={SSDP_MAX_AGE}\r\n'
+                   f'DATE: {email.utils.formatdate(usegmt=True)}\r\n'
+                   f'SERVER: {SERVER_ID}\r\n\r\n').encode('utf-8')
+            try:
+                self.sock.sendto(msg, ('ff02::c', 1900, 0,
+                                       self.ifindex))
+            except OSError:
+                pass
+        if nts == 'ssdp:alive':
+            self.last_notify = time.time()
+
+    def run(self):
+        try:
+            self.sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                self.sock.setsockopt(socket.SOL_SOCKET,
+                                     socket.SO_REUSEPORT, 1)
+            except (AttributeError, OSError):
+                pass
+            self.sock.bind(('::', 1900, 0, 0))
+            if self.ifindex:
+                self.sock.setsockopt(
+                    socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF,
+                    struct.pack('I', self.ifindex))
+            mreq = struct.pack('16sI', socket.inet_pton(
+                socket.AF_INET6, 'ff02::c'), self.ifindex)
+            self.sock.setsockopt(socket.IPPROTO_IPV6,
+                                 socket.IPV6_JOIN_GROUP, mreq)
+        except OSError as exc:
+            log(f'IPv6 SSDP unavailable: {exc}')
+            return
+        self.sock.settimeout(1)
+        log(f'IPv6 SSDP advertising {self.name!r} at {self.location} '
+            f'(interface index {self.ifindex})')
+        self.notify('ssdp:alive')
+        while True:
+            if time.time() - self.last_notify >= SSDP_ALIVE_INTERVAL:
+                self.notify('ssdp:alive')
+                log('IPv6 SSDP alive sent')
+            try:
+                data, addr = self.sock.recvfrom(8192)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            text = data.decode('utf-8', 'replace')
+            if not text.startswith('M-SEARCH'):
+                continue
+            match = re.search(r'(?im)^ST:\s*(\S+)', text)
+            st = match.group(1) if match else ''
+            for target in self.targets:
+                if st not in ('ssdp:all', target):
+                    continue
+                msg = ('HTTP/1.1 200 OK\r\n'
+                       f'CACHE-CONTROL: max-age={SSDP_MAX_AGE}\r\n'
+                       f'DATE: {email.utils.formatdate(usegmt=True)}\r\n'
+                       'EXT:\r\n'
+                       f'LOCATION: {self.location}\r\n'
+                       f'SERVER: {SERVER_ID}\r\n'
+                       f'ST: {target}\r\n'
+                       f'USN: {self.usn(target)}\r\n\r\n').encode('utf-8')
+                try:
+                    self.sock.sendto(msg, addr)
+                except OSError:
+                    pass
+
+
 # --------------------------------------------------------------------- HTTP
 
 def parse_soap_action(body):
@@ -1945,13 +2780,57 @@ input[type=file]{color:#e6f2f5}
 #picker div{margin:.35em 0;padding:.35em .5em;border:1px solid #1d5b6b;
 border-radius:.4em;background:#0a1f29}
 .note{color:#a9c6cf;font-size:.9em}
+.alert{color:#ff5252;font-weight:bold}
 img#iconPreview{max-width:96px;max-height:96px;vertical-align:middle}
+.addon-cards{display:flex;gap:1em;flex-wrap:wrap;margin:1em 0}
+.addon-card{border:1px solid #1d5b6b;border-radius:.6em;padding:1em;
+background:#0a1f29;text-align:center;width:10em}
+.addon-card img{width:96px;height:96px;object-fit:contain;display:block;margin:0 auto}
+.addon-card .addon-name{margin:.6em 0;word-break:break-all}
+.addon-list-icon{width:32px;height:32px;object-fit:contain;vertical-align:middle;margin:0 .4em}
 #msg{color:#35c4d8;font-weight:bold}
+.tabs{margin:1em 0}.tab{display:none}.tab.active{display:block}
+button.tabbtn.active{background:#0e7c86;border-color:#35c4d8}
+input[type=number]{width:6em;padding:.45em;background:#0d2733;color:#e6f2f5;border:1px solid #2b7f96;border-radius:.35em}
+#picker2 div{margin:.35em 0;padding:.35em .5em;border:1px solid #1d5b6b;border-radius:.4em;background:#0a1f29}
+.rule-row{background:#0a1f29;padding:.7em;border-radius:.5em;margin:.5em 0;border-left:4px solid #35c4d8}
+select,textarea{background:#0d2733;color:#e6f2f5;border:1px solid #2b7f96;border-radius:.35em;padding:.45em}
 button.added{background:#0e7c86;border-color:#35c4d8;color:#fff;
 font-weight:bold}
+#tab-tool .tool-section{border:1px solid #1d5b6b;border-radius:.6em;
+padding:1em 1.1em;margin:1em 0;background:#081c26}
+#tab-tool .tool-section>h2{border:none;background:none;padding:0;
+margin:.1em 0 .8em}
+#tab-tool .form-grid{display:grid;grid-template-columns:2fr 1fr;gap:1em}
+#tab-tool .form-grid3{display:grid;grid-template-columns:1fr 1fr 1fr;
+gap:1em}
+#tab-tool label.field{display:block;color:#a9c6cf;font-size:.9em}
+#tab-tool label.field input,#tab-tool label.field select{width:100%;
+box-sizing:border-box;margin-top:.3em}
+#tab-tool input[type=range]{width:100%}
+#tab-tool .rule-head{display:grid;grid-template-columns:1fr 1fr auto;
+gap:.6em;align-items:center}
+#tab-tool .rule-head select{width:100%;box-sizing:border-box}
+#tab-tool .pair{display:grid;grid-template-columns:1fr 1fr;gap:.6em}
+#tab-tool .pair input{width:100%;box-sizing:border-box}
+#playlistViewer{margin-top:1em}
+#playlistViewer .viewer{border:1px solid #2b7f96;border-radius:.5em;
+padding:1em;background:#0a1f29}
+#playlistViewer pre{overflow:auto;max-height:24em;background:#07151c;
+padding:.8em;border-radius:.4em;white-space:pre-wrap}
+@media (max-width:640px){
+#tab-tool .form-grid,#tab-tool .form-grid3,#tab-tool .pair,
+#tab-tool .rule-head{grid-template-columns:1fr}}
 </style></head><body>
 <h1>Kodi DLNA Proxy 設定</h1>
 <p id="msg"></p>
+<p class="tabs"><button class="tabbtn active" id="tabbtn-main" onclick="showTab('main')">サーバー／ルートメニュー</button>
+<button class="tabbtn" id="tabbtn-cache" onclick="showTab('cache')">プロキシキャッシュ設定</button>
+<button class="tabbtn" id="tabbtn-tool" onclick="showTab('tool')">KODIツール</button>
+<button class="tabbtn" id="tabbtn-addon" onclick="showTab('addon')">KODIアドオン実行</button>
+<button class="tabbtn" id="tabbtn-maintenance" onclick="showTab('maintenance')">メンテナンス</button>
+<button class="tabbtn" id="tabbtn-shutdown" onclick="showTab('shutdown')">システムシャットダウン</button></p>
+<div class="tab active" id="tab-main">
 
 <h2>サーバー名とアイコン</h2>
 <p>名前: <input type="text" id="name" placeholder="(空欄で既定名)"></p>
@@ -1976,19 +2855,162 @@ font-weight:bold}
 <p class="crumb" id="crumb"></p>
 <p><button onclick="addAll()">このフォルダ配下を全て追加</button></p>
 <div id="picker">読み込み中…</div>
+</div>
+<div class="tab" id="tab-cache">
+<h2>プロキシキャッシュ設定</h2>
+<p class="note">ライブラリ更新などでキャッシュを消した後、固定したリストと最近開いたリストを裏で作り直します。固定は最大3件、ページ数は最大50です。</p>
+<p>固定分の先読みページ数: <input type="number" id="pinnedPages" min="0" max="50"></p>
+<p>自動分の最大件数: <input type="number" id="autoMax" min="0" max="32">
+自動分の先読みページ数: <input type="number" id="autoPages" min="0" max="50"></p>
+<h2>固定するリスト（最大3件）</h2>
+<div id="pinned"></div>
+<p><button class="primary" onclick="save()">設定を保存</button></p>
+<h2>固定するリストを選ぶ（Kodiの階層から選ぶ）</h2>
+<p class="crumb" id="crumb2"></p>
+<div id="picker2">読み込み中…</div>
+</div>
 
+<div class="tab" id="tab-tool">
+<h2>KODI Music Playlist Generator</h2>
+<p class="note">作成した .xsp と .tbn を、Kodiのプレイリストフォルダ配下へ保存します。</p>
+<section class="tool-section">
+<h2>1. 音楽設定</h2>
+<div class="form-grid">
+<label class="field">プレイリスト名
+<input type="text" id="playlistName" placeholder="例：Random 10 Songs"></label>
+<label class="field">対象
+<select id="mediaType"><option value="albums">アルバム (Albums)</option><option value="songs">曲 (Songs)</option></select></label>
+</div>
+<p><label class="field">ダミーフォルダ（保存先サブフォルダ）
+<input type="text" id="playlistSubfolder" value="smart"></label></p>
+</section>
+<section class="tool-section">
+<h2>1.5 画像変換設定</h2>
+<p><input type="file" id="imageInput" accept="image/*" onchange="previewPlaylistImage(this)">
+<img id="imagePreview" alt="" style="max-width:96px;max-height:96px;vertical-align:middle"></p>
+<div class="form-grid3">
+<label class="field">幅 px
+<input type="number" id="imgWidth" value="512" min="1" max="4096"></label>
+<label class="field">高さ px
+<input type="number" id="imgHeight" value="512" min="1" max="4096"></label>
+<label class="field">画像形式
+<select id="imgFormat"><option value="image/png">PNG</option><option value="image/jpeg">JPEG</option></select></label>
+</div>
+<p><label class="field">画質（JPEG用）
+<input type="range" id="imgQuality" min="0" max="100" value="95"></label></p>
+</section>
+<section class="tool-section">
+<h2>2. 絞り込みルール</h2>
+<div id="rulesContainer"></div>
+<p><button onclick="addRule()">＋ ルールを追加</button></p>
+<p><label class="field">条件の判定
+<select id="matchType"><option value="all">すべての条件に一致 (AND)</option><option value="one">いずれかの条件に一致 (OR)</option></select></label></p>
+</section>
+<section class="tool-section">
+<h2>3. 表示順序と制限</h2>
+<div class="form-grid3">
+<label class="field">並び順
+<select id="orderField"><option value="year">年</option><option value="random">ランダム (Random)</option><option value="artist">アーティスト</option><option value="title">タイトル</option><option value="rating">評価</option><option value="playcount">再生回数</option></select></label>
+<label class="field">順序
+<select id="orderDir"><option value="descending">降順</option><option value="ascending">昇順</option></select></label>
+<label class="field">項目数（0で無制限）
+<input type="number" id="limitCount" value="0" min="0"></label>
+</div>
+<p><button class="primary" onclick="savePlaylistToKodi(false)">Kodiへ保存</button></p>
+<pre id="playlistPreview" style="white-space:pre-wrap"></pre>
+</section>
+<section class="tool-section">
+<h2>Kodi側プレイリスト一覧</h2>
+<p><button onclick="loadPlaylistFiles()">一覧を更新</button>
+<a href="/settings/api/playlists/backup.zip"><button type="button">一括バックアップ（zip）</button></a></p>
+<p>リストア用zip: <input type="file" id="restoreZip" accept=".zip,application/zip">
+<button onclick="restorePlaylists()">リストア</button></p>
+<div id="playlistDrop" style="border:2px dashed #35c4d8;border-radius:.5em;padding:1.2em;text-align:center;margin:.8em 0">
+ここへ .xsp / .tbn をドラッグ＆ドロップ<br>
+<span class="note">xspのみ、tbnのみ、両方同時に対応します。保存先は上のダミーフォルダです。</span>
+</div>
+<div id="playlistFiles">未読み込み</div>
+<div id="playlistViewer"></div>
+</section>
+<canvas id="playlistCanvas" style="display:none"></canvas>
+</div>
+
+<div class="tab" id="tab-addon">
+<h2>KODIアドオン実行</h2>
+<p class="note">KodiのWebサーバー（JSON-RPC）が有効な環境でのみ使えます。実行可能なアドオン一覧を取得して最大3件まで登録し、ここから実行できます。ライブラリ更新など、Kodi側で実行しているアドオンの起動に使ってください。</p>
+<div class="form-grid3" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:1em">
+<label>ユーザー名<br><input type="text" id="kodiRpcUser" autocomplete="off" style="width:100%;box-sizing:border-box"></label>
+<label>パスワード<br><input type="password" id="kodiRpcPassword" autocomplete="new-password" placeholder="(変更する場合のみ入力)" style="width:100%;box-sizing:border-box"></label>
+<label>ポート<br><input type="number" id="kodiRpcPort" min="1" max="65535" value="8080" style="width:100%;box-sizing:border-box"></label>
+</div>
+<p><button onclick="saveKodiCredentials()">認証情報を保存</button>
+<button class="danger" onclick="clearKodiCredentials()">認証情報を削除</button>
+<span class="note" id="kodiRpcState"></span></p>
+<p class="note">パスワードは設定ファイルに保存されます（ファイル権限は所有者のみ読み書き可にします）。設定画面自体に認証は無いため、LAN内のみで使う前提は従来どおりです。保存済みパスワードは画面へ表示しません。</p>
+<div id="registeredAddons"></div>
+<p><button onclick="loadKodiAddons()">アドオン一覧を取得</button>
+<button onclick="saveAddonRegistration()">登録を保存</button></p>
+<div id="addonList"></div>
+
+</div>
+
+<div class="tab" id="tab-maintenance">
+<h2>IPv6対応</h2>
+<p><label><input type="checkbox" id="ipv6Enabled"> IPv6対応を有効にする（変更後はプロキシ再起動が必要）</label></p>
+<p><button class="primary" onclick="save()">設定を保存</button></p>
+
+<h2>プロキシ再起動</h2>
+<p class="note">設定を保存してからプロキシ自身を再起動します。再起動中は数秒間、閲覧と再生が止まります。</p>
+<p><button onclick="restartProxy()">プロキシを再起動</button></p>
+
+<h2>KODI再起動</h2>
+<p class="note">systemdのユーザーサービス kodi.service がある環境でのみ使えます。プロキシからKodiを直接起動するのではなく、サービス経由で再起動するため二重起動にはなりません。そのサービスが無い環境では、Kodiの再起動は各環境の方法で行ってください。再起動中は再生と閲覧が止まります。Kodiの終了待ちで3分ほどかかる場合があります。</p>
+<p><button onclick="restartKodi()">KODIを再起動</button></p>
+<p id="kodiRestartStatus" class="alert"></p>
+<p id="kodiRestartHistory" class="note"></p>
+
+<h2>KODI画像キャッシュ削除</h2>
+<p class="note">ライブラリやスマートプレイリストの画像を変更しても古い画像が表示される場合に使います。Kodiの userdata/Thumbnails 配下と Database/Textures*.db を削除し、プロキシの閲覧キャッシュも消します。画像は次回表示時に作り直されるため、最初の表示は遅くなります。Kodiが古いキャッシュをメモリに保持している場合があるため、削除後はKodiの再起動も行ってください。</p>
+<p><button class="danger" onclick="clearKodiImageCache()">KODI画像キャッシュを削除</button></p>
+
+<h2>プロキシ閲覧キャッシュ削除</h2>
+<p class="note">プロキシが保持している一覧のキャッシュだけを消します。次に開いた一覧はKodiから取り直します。</p>
+<p><button onclick="clearProxyCache()">プロキシ閲覧キャッシュを削除</button></p>
+</div>
+
+<div class="tab" id="tab-shutdown">
+<h2>システムシャットダウン</h2>
+<p class="alert">注意：シャットダウンするとRaspberry Piが電源OFFになり、リモートでは操作不能になります。再び使うには、電源の入れ直しなど現地での操作が必要です。Kodiとプロキシも停止し、再生と閲覧はできなくなります。</p>
+<p><button class="danger" onclick="shutdownSystem()">電源OFF</button></p>
+<p class="note">ボタンを押すと、注意表示のうえで本当に電源OFFするか確認します。権限不足で実行できない場合は、その旨を表示します。</p>
+</div>
 <script>
-let entries=[], stack=[{id:'0',title:'Kodi ルート'}], pickerData=null;
+window.addEventListener('error',e=>{const m=document.getElementById('msg');if(m)m.textContent='画面エラー: '+e.message;});
+let entries=[], pinned=[], stack=[{id:'0',title:'Kodi ルート'}], stack2=[{id:'0',title:'Kodi ルート'}], pickerData=null, picker2Data=null;
+let picker2Loaded=false;
+function showTab(name){document.querySelectorAll('.tab').forEach(e=>e.classList.remove('active'));document.querySelectorAll('.tabbtn').forEach(e=>e.classList.remove('active'));$('tab-'+name).classList.add('active');$('tabbtn-'+name).classList.add('active');if(name==='cache'&&!picker2Loaded){picker2Loaded=true;showPicker2();}if(name==='tool')loadPlaylistFiles();}
 const $=id=>document.getElementById(id);
+async function fetchJson(url,options){const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),20000);try{const r=await fetch(url,{...(options||{}),signal:ctl.signal});return await r.json();}finally{clearTimeout(timer);}}
 function msg(t){$('msg').textContent=t;}
+function renderKodiRestartHistory(history){
+  const el=$('kodiRestartHistory');if(!el)return;
+  el.textContent=(history&&history.length)
+    ?'直近のKodi再起動時間（新しい順）: '+history.map(v=>v+'秒').join(' / ')
+    :'直近のKodi再起動時間: 履歴はまだありません';
+}
 async function load(){
-  const c=await (await fetch('/settings/api/config')).json();
+  let c;try{c=await fetchJson('/settings/api/config');}catch(e){msg('設定の読み込みに失敗しました: '+e);$('picker').textContent='読み込み失敗';return;}
   $('name').value=c.name||'';$('name').placeholder=c.default_name;
-  entries=c.entries||[];renderEntries();
-  $('showKodi').checked=!!c.show_kodi_entry;
+  entries=c.entries||[];pinned=c.pinned_entries||[];$('pinnedPages').value=c.pinned_pages??20;$('autoMax').value=c.auto_max??32;$('autoPages').value=c.auto_pages??20;renderEntries();renderPinned();
+  $('showKodi').checked=!!c.show_kodi_entry;$('ipv6Enabled').checked=!!c.ipv6_enabled;renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
   $('iconPreview').src=c.icon?('/icon.png?'+Date.now()):'';
   $('iconPreview').onerror=()=>{$('iconPreview').src='/icon.jpg?'+Date.now();};
   showPicker();
+}
+function renderPinned(){
+  $('pinned').innerHTML='';
+  pinned.forEach((e,i)=>{const d=document.createElement('div');d.className='entry';d.appendChild(document.createTextNode(e.name));const b=document.createElement('button');b.textContent='削除';b.className='danger';b.onclick=()=>{pinned.splice(i,1);renderPinned();if(picker2Data)renderPicker2();};d.appendChild(b);$('pinned').appendChild(d);});
+  if(!pinned.length)$('pinned').textContent='（固定なし）';
 }
 function renderEntries(){
   $('entries').innerHTML='';
@@ -2055,8 +3077,139 @@ async function save(){
   const r=await fetch('/settings/api/config',{method:'POST',
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({name:$('name').value,entries,
-      show_kodi_entry:$('showKodi').checked})});
+      show_kodi_entry:$('showKodi').checked,ipv6_enabled:$('ipv6Enabled').checked,pinned_entries:pinned,pinned_pages:+$('pinnedPages').value,auto_max:+$('autoMax').value,auto_pages:+$('autoPages').value})});
   msg(r.ok?'保存しました':'保存に失敗しました');
+  return r.ok;
+}
+async function restartProxy(){
+  if(!confirm('設定を保存してプロキシを再起動します。再起動中は数秒間、閲覧と再生が止まります。よろしいですか？'))return;
+  if(!await save())return;
+  msg('プロキシを再起動しています…');
+  try{await fetch('/settings/api/maintenance/restart',{method:'POST'});}catch(e){}
+  for(let i=0;i<30;i++){
+    await new Promise(r=>setTimeout(r,1000));
+    try{const r=await fetch('/health');if(r.ok){msg('プロキシを再起動しました');load();return;}}catch(e){}
+  }
+  msg('再起動後の応答を確認できませんでした。少し待って画面を再読み込みしてください');
+}
+async function restartKodi(){
+  if(!confirm('Kodiを再起動します。再起動中は再生と閲覧が止まります。Kodiの終了待ちで3分ほどかかる場合があります。よろしいですか？'))return;
+  const status=$('kodiRestartStatus');
+  const r=await fetch('/settings/api/maintenance/restart-kodi',{method:'POST'});
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok||!data.ok){status.textContent=data.error||'Kodi再起動を開始できませんでした';return;}
+  const started=Date.now();
+  for(let i=0;i<150;i++){
+    const elapsed=Math.round((Date.now()-started)/1000);
+    status.textContent='Kodiを再起動しています… '+elapsed+'秒経過（終了待ちで3分ほどかかる場合があります）';
+    await new Promise(res=>setTimeout(res,2000));
+    try{
+      const s=await fetchJson('/settings/api/maintenance/kodi-status');
+      if(s.restart&&!s.restart.running){
+        const total=s.restart.duration??Math.round((Date.now()-started)/1000);
+        if(s.restart.returncode===0&&s.active_state==='active')status.textContent='Kodiを再起動しました（'+total+'秒）';
+        else status.textContent='Kodi再起動の結果を確認してください（状態: '+(s.active_state||'不明')+'、'+total+'秒）'+(s.restart.error?' '+s.restart.error:'');
+        renderKodiRestartHistory(s.history);
+        return;
+      }
+    }catch(e){}
+  }
+  status.textContent='Kodi再起動の完了を確認できませんでした。少し待って状態を確認してください';
+}
+function renderRegisteredAddons(addons){
+ const box=$('registeredAddons');if(!box)return;box.innerHTML='';
+ if(!addons||!addons.length){box.textContent='登録済みアドオンはありません';return;}
+ const cards=document.createElement('div');cards.className='addon-cards';
+ addons.forEach(a=>{
+  const card=document.createElement('div');card.className='addon-card';
+  const img=document.createElement('img');img.alt='';
+  img.src='/settings/api/addons/icon?addonid='+encodeURIComponent(a.addonid);
+  img.onerror=()=>{img.style.display='none';};
+  card.appendChild(img);
+  const name=document.createElement('div');name.className='addon-name';
+  name.textContent=a.name;card.appendChild(name);
+  const b=document.createElement('button');b.textContent='実行';b.className='primary';
+  b.onclick=()=>executeKodiAddon(a.addonid,a.name);card.appendChild(b);
+  cards.appendChild(card);
+ });
+ box.appendChild(cards);
+}
+async function saveKodiCredentials(){
+ const payload={username:$('kodiRpcUser').value.trim(),password:$('kodiRpcPassword').value,port:+$('kodiRpcPort').value};
+ const r=await fetch('/settings/api/addons/credentials',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+ const data=await r.json().catch(()=>({}));
+ if(r.ok&&data.ok){$('kodiRpcPassword').value='';$('kodiRpcState').textContent=data.has_password?'パスワード保存済み':'';msg('認証情報を保存しました');}
+ else msg('認証情報の保存に失敗しました: '+(data.error||r.status));
+}
+async function clearKodiCredentials(){
+ if(!confirm('保存済みのKodi認証情報を削除しますか？'))return;
+ $('kodiRpcUser').value='';$('kodiRpcPassword').value='';
+ const r=await fetch('/settings/api/addons/credentials',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'',clear_password:true,port:+$('kodiRpcPort').value})});
+ const data=await r.json().catch(()=>({}));
+ if(r.ok&&data.ok){$('kodiRpcState').textContent='';msg('認証情報を削除しました');}
+ else msg('認証情報の削除に失敗しました: '+(data.error||r.status));
+}
+async function loadKodiAddons(){
+ const box=$('addonList');box.textContent='アドオン一覧を取得しています…';
+ try{
+  const data=await fetchJson('/settings/api/addons');
+  if(data.error){box.textContent='取得失敗: '+data.error;return;}
+  renderRegisteredAddons(data.registered);
+  box.innerHTML='';
+  if(!data.addons.length){box.textContent='実行可能なアドオンが見つかりませんでした';return;}
+  const registered=new Set((data.registered||[]).map(a=>a.addonid));
+  data.addons.forEach(a=>{
+   const label=document.createElement('label');label.style.display='block';
+   const check=document.createElement('input');check.type='checkbox';
+   check.className='addonCheck';check.value=a.addonid;
+   check.dataset.name=a.name;check.checked=registered.has(a.addonid);
+   label.appendChild(check);
+   const icon=document.createElement('img');icon.alt='';icon.className='addon-list-icon';
+   icon.src='/settings/api/addons/icon?addonid='+encodeURIComponent(a.addonid);
+   icon.onerror=()=>{icon.style.display='none';};
+   label.appendChild(icon);
+   label.appendChild(document.createTextNode(' '+a.name+' ('+a.addonid+(a.type?' / '+a.type:'')+')'));
+   box.appendChild(label);
+  });
+ }catch(e){box.textContent='取得失敗: '+e;}
+}
+async function saveAddonRegistration(){
+ const checks=[...document.querySelectorAll('.addonCheck:checked')];
+ if(checks.length>3){msg('登録は最大3件までです');return;}
+ const addons=checks.map(c=>({addonid:c.value,name:c.dataset.name}));
+ const r=await fetch('/settings/api/addons/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({addons})});
+ const data=await r.json().catch(()=>({}));
+ if(r.ok&&data.ok){renderRegisteredAddons(data.registered);msg('アドオン登録を保存しました（'+data.registered.length+'件）');}
+ else msg('登録保存に失敗しました: '+(data.error||r.status));
+}
+async function executeKodiAddon(addonid,name){
+ if(!confirm('アドオン「'+name+'」を実行しますか？'))return;
+ const r=await fetch('/settings/api/addons/execute',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({addonid})});
+ const data=await r.json().catch(()=>({}));
+ msg(r.ok&&data.ok?'アドオンを実行しました: '+name:'実行に失敗しました: '+(data.error||r.status));
+}
+async function shutdownSystem(){
+ const warning='注意：シャットダウンするとRaspberry Piが電源OFFになり、リモートでは操作不能になります。再び使うには、電源の入れ直しなど現地での操作が必要です。Kodiとプロキシも停止し、再生と閲覧はできなくなります。';
+ if(!confirm(warning))return;
+ if(!confirm('本当に電源OFFしますか？'))return;
+ msg('シャットダウンを実行しています…');
+ try{
+  const r=await fetch('/settings/api/system/shutdown',{method:'POST'});
+  const data=await r.json().catch(()=>({}));
+  msg(r.ok&&data.ok?'シャットダウンを開始しました':('シャットダウンに失敗しました: '+(data.error||r.status)));
+ }catch(e){msg('シャットダウン要求を送りました（応答が途切れた場合は電源OFFが始まっている可能性があります）');}
+}
+async function clearKodiImageCache(){
+  if(!confirm('Kodiの画像キャッシュ（Thumbnails配下とTextures*.db）を全て削除します。削除後はKodiの再起動も必要です。よろしいですか？'))return;
+  msg('KODI画像キャッシュを削除しています…');
+  const r=await fetch('/settings/api/maintenance/clear-kodi-image-cache',{method:'POST'});
+  const data=await r.json().catch(()=>({}));
+  if(r.ok&&data.ok)msg('KODI画像キャッシュを削除しました（'+data.deleted_files+'ファイル、'+Math.round(data.deleted_bytes/1048576*10)/10+' MiB）。Kodiを再起動してください');
+  else msg('削除に失敗しました: '+(data.error||r.status));
+}
+async function clearProxyCache(){
+  const r=await fetch('/cache/clear');
+  msg(r.ok?'プロキシ閲覧キャッシュを削除しました':'削除に失敗しました');
 }
 async function uploadIcon(){
   const f=$('iconFile').files[0];if(!f){msg('ファイルを選んでください');return;}
@@ -2077,9 +3230,8 @@ async function showPicker(){
     $('crumb').appendChild(document.createTextNode(' / '));
   });
   $('picker').textContent='読み込み中…';
-  const r=await fetch('/settings/api/containers?object_id='+
-    encodeURIComponent(cur.id));
-  pickerData=await r.json();
+  try{pickerData=await fetchJson('/settings/api/containers?object_id='+
+    encodeURIComponent(cur.id));}catch(e){$('picker').textContent='読み込み失敗: '+e;return;}
   if(pickerData.error){$('picker').textContent='エラー: '+pickerData.error;
     pickerData=null;return;}
   renderPicker();
@@ -2110,8 +3262,264 @@ function renderPicker(){
       '※ 先頭'+pickerData.containers.length+'件のみ表示（全'+
       pickerData.total+'件）。「全て追加」は全件が対象です'));
 }
+async function showPicker2(){
+  const cur=stack2[stack2.length-1];$('crumb2').innerHTML='';
+  stack2.forEach((s,i)=>{const b=document.createElement('button');b.textContent=s.title;b.onclick=()=>{stack2=stack2.slice(0,i+1);showPicker2();};$('crumb2').appendChild(b);$('crumb2').appendChild(document.createTextNode(' / '));});
+  $('picker2').textContent='読み込み中…';
+  try{picker2Data=await fetchJson('/settings/api/containers?object_id='+encodeURIComponent(cur.id));}catch(e){$('picker2').textContent='読み込み失敗: '+e;return;}
+  if(picker2Data.error){$('picker2').textContent='エラー: '+picker2Data.error;picker2Data=null;return;}
+  renderPicker2();
+}
+function renderPicker2(){
+  $('picker2').innerHTML='';
+  picker2Data.containers.forEach(c=>{
+    const d=document.createElement('div');
+    const pin=document.createElement('button');
+    const isPinned=pinned.some(e=>e.object_id===c.object_id);
+    pin.textContent=isPinned?'固定済み':'固定する';
+    if(isPinned)pin.className='added';
+    pin.onclick=()=>{const i=pinned.findIndex(e=>e.object_id===c.object_id);if(i>=0)pinned.splice(i,1);else if(pinned.length>=3){msg('固定は最大3件です');return;}else pinned.push({name:c.title,object_id:c.object_id});renderPinned();renderPicker2();};
+    const open=document.createElement('button');open.textContent='開く';
+    open.onclick=()=>{stack2.push({id:c.object_id,title:c.title});showPicker2();};
+    d.appendChild(pin);d.appendChild(open);
+    d.appendChild(document.createTextNode(' '+c.title+(c.child_count!=null&&c.child_count>0?' ('+c.child_count+')':'')));
+    $('picker2').appendChild(d);
+  });
+}
+
+let currentGenres=["J-Pop","Rock","Jazz","Classical","Electronic","Anime"];
+function esc(s){return s?s.replace(/[<>&'"]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&apos;'}[c])):"";}
+function previewPlaylistImage(input){const f=input.files&&input.files[0];if(!f)return;const r=new FileReader();r.onload=e=>{$('imagePreview').src=e.target.result;};r.readAsDataURL(f);}
+function toggleGenre(tag,value){const row=tag.closest('.rule-row');const input=row.querySelector('.ruleValue');let selected=input.value.split(',').map(v=>v.trim()).filter(v=>v);if(selected.includes(value)){selected=selected.filter(v=>v!==value);tag.classList.remove('added');}else{selected.push(value);tag.classList.add('added');}input.value=selected.join(', ');}
+function addRule(){
+ const row=document.createElement('div');row.className='rule-row';
+ row.innerHTML=`<div class="rule-head"><select class="field" onchange="toggleHelper(this)"><option value="artist">アーティスト</option><option value="genre">ジャンル</option><option value="title">タイトル</option><option value="year">年</option><option value="rating">評価</option><option value="path">パス</option></select>
+ <select class="operator"><option value="contains">を含む</option><option value="is">と一致する</option><option value="doesnotcontain">を含まない</option></select>
+ <button class="danger" onclick="this.closest('.rule-row').remove()">削除</button></div>
+ <div class="artist-helper"><p>漢字（そのまま出力）</p><div class="pair"><input type="text" class="jpS" placeholder="姓（漢字）"><input type="text" class="jpG" placeholder="名（漢字）"></div>
+ <p>ひらがな（カナ・ローマ字を自動生成）</p><div class="pair"><input type="text" class="kanaS" placeholder="せい"><input type="text" class="kanaG" placeholder="めい"></div>
+ <p>直接入力／海外アーティスト（1行1項目）<br><textarea class="rawList" style="width:100%;height:4em"></textarea></p></div>
+ <div class="genre-helper" style="display:none"><p>${currentGenres.map(g=>`<button type="button" onclick="toggleGenre(this,'${g}')">${g}</button>`).join('')}</p></div>
+ <div class="normal-input" style="display:none"><input type="text" class="ruleValue" placeholder="値を入力" style="width:100%"></div>`;
+ $('rulesContainer').appendChild(row);
+}
+function toggleHelper(select){const row=select.closest('.rule-row');row.querySelector('.artist-helper').style.display=select.value==='artist'?'block':'none';row.querySelector('.genre-helper').style.display=select.value==='genre'?'block':'none';row.querySelector('.normal-input').style.display=(select.value!=='artist'&&select.value!=='genre')?'block':'none';}
+function getFullVariations(text, allowReverse = false) {
+if (!text) return [];
+let results = new Set();
+const jpHalf = text.trim().replace(/ /g, ' ');
+const jpFull = text.trim().replace(/ /g, ' ');
+[jpHalf, jpFull].forEach(t => {
+results.add(t);
+const katakana = t.replace(/[\u3041-\u3096]/g, m => String.fromCharCode(m.charCodeAt(0) + 0x60));
+results.add(katakana);
+});
+const romanMap = {'あ':['a'],'い':['i'],'う':['u'],'え':['e'],'お':['o'],'か':['ka'],'き':['ki'],'く':['ku'],'け':['ke'],'こ':['ko'],'さ':['sa'],'し':['shi','si'],'す':['su'],'せ':['se'],'そ':['so'],'た':['ta'],'ち':['chi','ti'],'つ':['tsu','tu'],'て':['te'],'と':['to'],'な':['na'],'に':['ni'],'ぬ':['nu'],'ね':['ne'],'の':['no'],'は':['ha'],'ひ':['hi'],'ふ':['fu','hu'],'へ':['he'],'ほ':['ho'],'ま':['ma'],'み':['mi'],'む':['mu'],'め':['me'],'も':['mo'],'や':['ya'],'ゆ':['yu'],'よ':['yo'],'ら':['ra'],'り':['ri'],'る':['ru'],'れ':['re'],'ろ':['ro'],'わ':['wa'],'を':['wo','o'],'ん':['n','nn'],'が':['ga'],'ぎ':['gi'],'ぐ':['gu'],'げ':['ge'],'ご':['go'],'ざ':['za'],'じ':['ji','zi'],'ず':['zu'],'ぜ':['ze'],'ぞ':['zo'],'だ':['da'],'ぢ':['ji','di'],'づ':['zu','du'],'て':['de'],'ど':['do'],'ば':['ba'],'び':['bi'],'ぶ':['bu'],'べ':['be'],'ぼ':['bo'],'ぱ':['pa'],'ぴ':['pi'],'ぷ':['pu'],'ぺ':['pe'],'ぽ':['po'],'きゃ':['kya'],'きゅ':['kyu'],'きょ':['kyo'],'しゃ':['sha','sya'],'しゅ':['shu','syu'],'しょ':['sho','syo'],'ちゃ':['cha','tya'],'ちゅ':['chu','tyu'],'ちょ':['cho','tyo'],'にゃ':['nya'],'にゅ':['nyu'],'にょ':['nyo'],'ひゃ':['hya'],'ひゅ':['hyu'],'ひょ':['hyo'],'みゃ':['mya'],'みゅ':['myu'],'みょ':['myo'],'りゃ':['rya'],'りゅ':['ryu'],'りょ':['ryo'],'ぎゃ':['gya'],'ぎゅ':['gyu'],'ぎょ':['gyo'],'じゃ':['ja','zya'],'じゅ':['ju','zyu'],'じょ':['jo','zyo'],'びゃ':['bya'],'びゅ':['byu'],'びょ':['byo'],'ぴゃ':['pya'],'ぴゅ':['pyu'],'ぴょ':['pyo'],'っ':['t','s','k','p']};
+function toRoman(str) {
+let s = str.replace(/ /g, ' ');
+let patterns = [''];
+let i = 0;
+while (i < s.length) {
+let found = false;
+if (i + 1 < s.length) {
+let doubleChar = s.substring(i, i + 2);
+if (romanMap[doubleChar]) {
+let nextPatterns = [];
+patterns.forEach(p => { romanMap[doubleChar].forEach(r => nextPatterns.push(p + r)); });
+patterns = nextPatterns;
+i += 2; found = true;
+}
+}
+if (!found) {
+let singleChar = s.substring(i, i + 1);
+if (romanMap[singleChar]) {
+let nextPatterns = [];
+patterns.forEach(p => {
+if (singleChar === 'っ' && i + 1 < s.length) {
+let nextChar = s.substring(i+1, i+2);
+let nextRom = romanMap[nextChar] ? romanMap[nextChar][0][0] : '';
+nextPatterns.push(p + nextRom);
+} else {
+romanMap[singleChar].forEach(r => nextPatterns.push(p + r));
+}
+});
+patterns = nextPatterns;
+} else {
+patterns = patterns.map(p => p + singleChar);
+}
+i++;
+}
+}
+return patterns;
+}
+toRoman(jpHalf).forEach(r => results.add(r));
+if(allowReverse && jpHalf.includes(' ')) {
+const parts = jpHalf.split(' ');
+if(parts.length === 2) {
+const reversed = parts[1] + ' ' + parts[0];
+toRoman(reversed).forEach(r => results.add(r));
+}
+}
+return Array.from(results);
+}
+
+
+function buildXSP(){
+ const name=$('playlistName').value.trim()||'Playlist';
+ const limit=parseInt($('limitCount').value)||0;
+ let xml=`<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n<smartplaylist type="${$('mediaType').value}">\n`;
+ xml+=`    <name>${esc(name)}</name>\n    <match>${$('matchType').value}</match>\n`;
+ document.querySelectorAll('.rule-row').forEach(row=>{
+  const field=row.querySelector('.field').value;const op=row.querySelector('.operator').value;
+  if(field==='artist'){
+   const v=new Set();const kanjiS=row.querySelector('.jpS').value.trim();const kanjiG=row.querySelector('.jpG').value.trim();
+   if(kanjiS||kanjiG){v.add((kanjiS+kanjiG).trim());v.add((kanjiS+' '+kanjiG).trim());}
+   const kanaS=row.querySelector('.kanaS').value.trim();const kanaG=row.querySelector('.kanaG').value.trim();
+   if(kanaS||kanaG){getFullVariations((kanaS+' '+kanaG).trim(),true).forEach(x=>v.add(x));}
+   row.querySelector('.rawList').value.split('\\n').forEach(val=>{const line=val.trim();if(line){if(/[ぁ-ん]/.test(line))getFullVariations(line,false).forEach(x=>v.add(x));else v.add(line);}});
+   if(v.size){xml+=`    <rule field="artist" operator="${op}">\n`;v.forEach(val=>xml+=`        <value>${esc(val)}</value>\n`);xml+=`    </rule>\n`;}
+  }else{
+   const vals=row.querySelector('.ruleValue').value.split(',').map(v=>v.trim()).filter(v=>v);
+   if(vals.length){xml+=`    <rule field="${field}" operator="${op}">\n`;vals.forEach(v=>xml+=`        <value>${esc(v)}</value>\n`);xml+=`    </rule>\n`;}
+  }
+ });
+ if(limit>0)xml+=`    <limit>${limit}</limit>\n`;
+ xml+=`    <order direction="${$('orderDir').value}">${$('orderField').value}</order>\n</smartplaylist>`;
+ return xml;
+}
+async function makeTbnBase64(){
+ const f=$('imageInput').files&&$('imageInput').files[0];if(!f)return null;
+ const dataUrl=await new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(f);});
+ const img=await new Promise((res,rej)=>{const i=new Image();i.onload=()=>res(i);i.onerror=rej;i.src=dataUrl;});
+ const canvas=$('playlistCanvas');canvas.width=parseInt($('imgWidth').value)||512;canvas.height=parseInt($('imgHeight').value)||512;
+ canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
+ const blob=await new Promise(res=>canvas.toBlob(res,$('imgFormat').value,$('imgQuality').value/100));
+ const buf=new Uint8Array(await blob.arrayBuffer());let bin='';buf.forEach(b=>bin+=String.fromCharCode(b));return btoa(bin);
+}
+async function savePlaylistToKodi(overwrite){
+ const name=$('playlistName').value.trim();if(!name){msg('プレイリスト名を入力してください');return;}
+ const xml=buildXSP();$('playlistPreview').textContent=xml;
+ const payload={name,subfolder:$('playlistSubfolder').value.trim(),xsp:xml,tbn_base64:await makeTbnBase64(),overwrite:!!overwrite};
+ const r=await fetch('/settings/api/playlist',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+ const result=await r.json().catch(()=>({}));
+ if(result.exists&&result.exists.length){if(confirm('既存ファイルがあります: '+result.exists.join(', ')+'\\n上書きしますか？（バックアップを作成します）'))savePlaylistToKodi(true);return;}
+ msg(r.ok?'Kodiへ保存しました: '+(result.saved||[]).join(', '):'保存に失敗しました: '+(result.error||r.status));
+}
+
+async function deletePlaylistPaths(paths,label){
+ if(!confirm(label+' を削除しますか？'))return;
+ for(const path of paths){
+  const r=await fetch('/settings/api/playlists/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path})});
+  if(!r.ok){msg('削除に失敗しました: '+path);break;}
+ }
+ msg('削除しました: '+label);loadPlaylistFiles();
+}
+async function viewPlaylist(path){
+ const box=$('playlistViewer');box.textContent='読み込み中…';
+ try{
+  const data=await fetchJson('/settings/api/playlists/view?path='+encodeURIComponent(path));
+  if(data.error){box.textContent='表示失敗: '+data.error;return;}
+  box.innerHTML='';
+  const panel=document.createElement('div');panel.className='viewer';
+  const title=document.createElement('h3');title.textContent=data.path;panel.appendChild(title);
+  if(data.tbn_base64){
+   const img=document.createElement('img');
+   img.src='data:'+data.tbn_mime+';base64,'+data.tbn_base64;
+   img.style.maxWidth='160px';img.style.maxHeight='160px';panel.appendChild(img);
+  }
+  const lines=[];
+  const doc=new DOMParser().parseFromString(data.content,'text/xml');
+  const root=doc.documentElement;
+  if(root&&root.tagName==='smartplaylist'){
+   lines.push('対象: '+(root.getAttribute('type')||''));
+   const known=['name','match','rule','limit','order'];
+   const nameEl=root.querySelector(':scope > name');
+   const matchEl=root.querySelector(':scope > match');
+   const limitEl=root.querySelector(':scope > limit');
+   const orderEl=root.querySelector(':scope > order');
+   if(nameEl)lines.push('名前: '+nameEl.textContent);
+   if(matchEl)lines.push('条件の判定: '+matchEl.textContent);
+   root.querySelectorAll(':scope > rule').forEach(rule=>{
+    const values=[...rule.querySelectorAll(':scope > value')].map(v=>v.textContent);
+    lines.push('ルール: '+(rule.getAttribute('field')||'')+' '+(rule.getAttribute('operator')||'')+' '+values.join(', '));
+   });
+   if(limitEl)lines.push('項目数制限: '+limitEl.textContent);
+   if(orderEl)lines.push('並び順: '+orderEl.textContent+' ('+(orderEl.getAttribute('direction')||'')+')');
+   const unknown=[...root.children].map(e=>e.tagName).filter(t=>!known.includes(t));
+   if(unknown.length)lines.push('その他の要素: '+unknown.join(', '));
+  }else{
+   lines.push('smartplaylistとして解析できませんでした。下の原文を確認してください。');
+  }
+  const summary=document.createElement('pre');summary.textContent=lines.join(String.fromCharCode(10));panel.appendChild(summary);
+  const rawTitle=document.createElement('p');rawTitle.textContent='原文（.xsp）';panel.appendChild(rawTitle);
+  const raw=document.createElement('pre');raw.textContent=data.content;panel.appendChild(raw);
+  const close=document.createElement('button');close.textContent='閉じる';
+  close.onclick=()=>{box.innerHTML='';};panel.appendChild(close);
+  box.appendChild(panel);
+  panel.scrollIntoView({behavior:'smooth',block:'nearest'});
+ }catch(e){box.textContent='表示失敗: '+e;}
+}
+async function loadPlaylistFiles(){
+ const box=$('playlistFiles');box.textContent='読み込み中…';
+ try{
+  const data=await fetchJson('/settings/api/playlists');box.innerHTML='';
+  if(!data.files.length){box.textContent='（ファイルなし）';return;}
+  const groups={};
+  data.files.forEach(f=>{
+   const key=f.path.replace(/\\.(xsp|tbn)$/i,'');
+   groups[key]=groups[key]||{};
+   if(/\\.xsp$/i.test(f.path))groups[key].xsp=f;else groups[key].tbn=f;
+  });
+  Object.keys(groups).sort().forEach(key=>{
+   const g=groups[key];const d=document.createElement('div');d.className='entry';
+   const sizes=[g.xsp?'xsp '+g.xsp.size+' bytes':null,g.tbn?'tbn '+g.tbn.size+' bytes':null].filter(Boolean).join(' / ');
+   d.appendChild(document.createTextNode(key+' ('+sizes+')'));
+   const view=document.createElement('button');view.textContent='表示';
+   view.disabled=!g.xsp;view.onclick=()=>viewPlaylist(g.xsp.path);
+   d.appendChild(view);
+   [['xsp削除',g.xsp?[g.xsp.path]:null],['tbn削除',g.tbn?[g.tbn.path]:null],['両方削除',[g.xsp,g.tbn].filter(Boolean).map(f=>f.path)]].forEach(([label,paths])=>{
+    const b=document.createElement('button');b.textContent=label;b.className='danger';b.disabled=!paths||!paths.length;
+    b.onclick=()=>deletePlaylistPaths(paths,key+' '+label);d.appendChild(b);
+   });
+   box.appendChild(d);
+  });
+ }catch(e){box.textContent='読み込み失敗: '+e;}
+}
+async function restoreDroppedFiles(fileList){
+ const files=[...fileList].filter(f=>/\\.(xsp|tbn)$/i.test(f.name));
+ if(!files.length){msg('.xsp / .tbn ファイルをドロップしてください');return;}
+ const names=files.map(f=>f.name).join(', ');
+ if(!confirm(names+' をダミーフォルダへリストアします。同名ファイルは上書きされます。よろしいですか？'))return;
+ const payload=[];
+ for(const f of files){
+  const buf=new Uint8Array(await f.arrayBuffer());let bin='';buf.forEach(b=>bin+=String.fromCharCode(b));
+  payload.push({name:f.name,base64:btoa(bin)});
+ }
+ const r=await fetch('/settings/api/playlists/restore-files',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subfolder:$('playlistSubfolder').value.trim()||'smart',files:payload})});
+ const result=await r.json().catch(()=>({}));
+ msg(r.ok?'リストアしました: '+((result.restored||[]).join(', ')):'リストアに失敗しました: '+(result.error||r.status));
+ loadPlaylistFiles();
+}
+function setupPlaylistDrop(){
+ const zone=$('playlistDrop');if(!zone||zone.dataset.ready)return;zone.dataset.ready='1';
+ ['dragenter','dragover'].forEach(ev=>zone.addEventListener(ev,e=>{e.preventDefault();zone.style.background='#0e7c86';}));
+ ['dragleave','drop'].forEach(ev=>zone.addEventListener(ev,e=>{e.preventDefault();zone.style.background='';}));
+ zone.addEventListener('drop',e=>restoreDroppedFiles(e.dataTransfer.files));
+}
+async function restorePlaylists(){
+ const f=$('restoreZip').files&&$('restoreZip').files[0];if(!f){msg('リストア用zipを選んでください');return;}
+ if(!confirm('zip内の .xsp / .tbn をKodi側へリストアします。同名ファイルは上書きされます。よろしいですか？'))return;
+ const r=await fetch('/settings/api/playlists/restore',{method:'POST',body:f});
+ const result=await r.json().catch(()=>({}));
+ msg(r.ok?'リストアしました: '+((result.restored||[]).length)+'件':'リストアに失敗しました: '+(result.error||r.status));
+ loadPlaylistFiles();
+}
 load();
+try{addRule();setupPlaylistDrop();}catch(e){msg('KODIツール初期化エラー: '+e);}
 </script></body></html>"""
+
+
+HANDLER_SLOTS = threading.BoundedSemaphore(MAX_HANDLER_THREADS)
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -2125,7 +3533,9 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     request_queue_size = 64
 
     def __init__(self, *args, **kwargs):
-        self._slots = threading.BoundedSemaphore(MAX_HANDLER_THREADS)
+        # Shared between the IPv4 and IPv6 listeners, so the cap
+        # is on total handler threads, not per listener.
+        self._slots = HANDLER_SLOTS
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
@@ -2148,6 +3558,18 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._slots.release()
+
+
+class BoundedThreadingHTTPServer6(BoundedThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6,
+                                   socket.IPV6_V6ONLY, 1)
+        except (AttributeError, OSError):
+            pass
+        super().server_bind()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2203,7 +3625,64 @@ class Handler(BaseHTTPRequestHandler):
                 'entries': self.proxy.root_entries(),
                 'show_kodi_entry': bool(
                     self.proxy.config.get('show_kodi_entry')),
+                'pinned_entries': self.proxy.pinned_entries(),
+                'pinned_pages': self.proxy.cache_setting(
+                    'pinned_pages', 20, 0, 50),
+                'auto_max': self.proxy.cache_setting(
+                    'auto_max', 32, 0, 32),
+                'auto_pages': self.proxy.cache_setting(
+                    'auto_pages', 20, 0, 50),
+                'ipv6_enabled': bool(
+                    self.proxy.config.get('ipv6_enabled')),
+                'version': VERSION,
+                'kodi_restart_history':
+                    self.proxy.kodi_restart_history(),
+                'registered_addons':
+                    self.proxy.registered_addons(),
+                'kodi_jsonrpc_username': str(
+                    self.proxy.config.get(
+                        'kodi_jsonrpc_username') or ''),
+                'kodi_jsonrpc_has_password': bool(
+                    self.proxy.config.get(
+                        'kodi_jsonrpc_password')),
+                'kodi_jsonrpc_port': self.proxy.config.get(
+                    'kodi_jsonrpc_port') or 8080,
             })
+        elif path == '/settings/api/maintenance/kodi-status':
+            self.send_json(self.proxy.kodi_service_status())
+        elif path == '/settings/api/addons/icon':
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            addonid = (query.get('addonid') or [''])[0]
+            try:
+                data, content_type = self.proxy.addon_icon(addonid)
+                self.send_body(data, content_type, extra={
+                    'Cache-Control': 'private, max-age=3600'})
+            except Exception:
+                self.send_body(b'', 'text/plain', status=404)
+        elif path == '/settings/api/addons':
+            try:
+                self.send_json({
+                    'addons': self.proxy.list_kodi_addons(),
+                    'registered': self.proxy.registered_addons()})
+            except Exception as exc:
+                self.send_json({'error': str(exc)}, status=502)
+        elif path == '/settings/api/playlists/view':
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            relative = (query.get('path') or [''])[0]
+            try:
+                self.send_json(
+                    self.proxy.view_playlist_file(relative))
+            except Exception as exc:
+                self.send_json({'error': str(exc)}, status=400)
+        elif path == '/settings/api/playlists':
+            self.send_json({'files': self.proxy.playlist_files()})
+        elif path == '/settings/api/playlists/backup.zip':
+            self.send_body(self.proxy.playlist_backup_zip(),
+                           'application/zip', extra={
+                               'Content-Disposition':
+                               'attachment; filename="kodi-playlists.zip"'})
         elif path == '/settings/api/containers':
             query = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query)
@@ -2250,12 +3729,71 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if path == '/settings/api/config':
                     self.proxy.update_config(json.loads(body or b'{}'))
+                elif path == '/settings/api/playlists/delete':
+                    result = self.proxy.delete_playlist_file(
+                        str(json.loads(body or b'{}').get('path') or ''))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/playlists/restore':
+                    result = self.proxy.restore_playlist_zip(body)
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/playlists/restore-files':
+                    result = self.proxy.restore_playlist_files(
+                        json.loads(body or b'{}'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/playlist':
+                    result = self.proxy.save_playlist(
+                        json.loads(body or b'{}'))
+                    self.send_json({'ok': True, **result})
+                    return
                 elif path == '/settings/api/icon':
                     if len(body) > 5 * 1024 * 1024:
                         raise ValueError('icon too large (max 5 MiB)')
                     self.proxy.set_icon(body)
                 elif path == '/settings/api/icon/delete':
                     self.proxy.delete_icon()
+                elif path == '/settings/api/maintenance/restart':
+                    self.send_json({'ok': True})
+                    self.proxy.schedule_restart()
+                    return
+                elif path == '/settings/api/system/shutdown':
+                    result = self.proxy.shutdown_system()
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/addons/credentials':
+                    result = self.proxy.save_kodi_credentials(
+                        json.loads(body or b'{}'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/addons/register':
+                    result = self.proxy.register_addons(
+                        json.loads(body or b'{}'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/addons/execute':
+                    result = self.proxy.execute_kodi_addon(
+                        str(json.loads(body or b'{}').get(
+                            'addonid') or ''))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/maintenance/restart-kodi':
+                    if self.proxy.schedule_kodi_restart():
+                        self.send_json({'ok': True})
+                    else:
+                        self.send_json(
+                            {'error': 'systemdのユーザーサービス '
+                                      'kodi.service が見つかりません。'
+                                      'Kodiの再起動は各環境の方法で'
+                                      '行ってください'},
+                            status=400)
+                    return
+                elif path == ('/settings/api/maintenance/'
+                              'clear-kodi-image-cache'):
+                    result = self.proxy.clear_kodi_image_cache()
+                    self.send_json({'ok': True, **result})
+                    return
                 else:
                     self.send_json({'error': 'not found'}, status=404)
                     return
@@ -2373,14 +3911,102 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         log(f'UNSUBSCRIBE {path} removed={str(removed).lower()}')
 
-def detect_advertise_ip(upstream_url):
-    host = urllib.parse.urlparse(upstream_url).hostname or '192.168.1.1'
+def _is_private_ipv4(ip):
+    try:
+        parts = [int(part) for part in ip.split('.')]
+    except ValueError:
+        return False
+    if len(parts) != 4:
+        return False
+    return (parts[0] == 10
+            or (parts[0] == 172 and 16 <= parts[1] <= 31)
+            or (parts[0] == 192 and parts[1] == 168))
+
+
+def _udp_source_ip(host):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect((host, 9))
         return sock.getsockname()[0]
     except OSError:
-        return '127.0.0.1'
+        return None
+    finally:
+        sock.close()
+
+
+def detect_advertise_ip(upstream_url):
+    # The advertised address must be reachable from DLNA
+    # clients.  At cold boot Kodi may not be discoverable yet,
+    # leaving the upstream fallback on 127.0.0.1; deriving the
+    # advertised address from that would publish an unusable
+    # LOCATION.  Fall back to the host's own LAN address.
+    host = urllib.parse.urlparse(upstream_url).hostname
+    if host and not host.startswith('127.'):
+        ip = _udp_source_ip(host)
+        if ip and not ip.startswith('127.'):
+            return ip
+    candidates = []
+    try:
+        for info in socket.getaddrinfo(
+                socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in candidates:
+                candidates.append(ip)
+    except OSError:
+        pass
+    for ip in candidates:
+        if _is_private_ipv4(ip):
+            return ip
+    # Default gateway from /proc/net/route (little-endian hex).
+    try:
+        with open('/proc/net/route') as fh:
+            for line in fh.readlines()[1:]:
+                fields = line.split()
+                if len(fields) > 2 and fields[1] == '00000000' \
+                        and fields[2] != '00000000':
+                    raw = bytes.fromhex(fields[2])
+                    gateway = socket.inet_ntoa(raw[::-1])
+                    ip = _udp_source_ip(gateway)
+                    if ip and not ip.startswith('127.'):
+                        return ip
+                    break
+    except OSError:
+        pass
+    for ip in candidates:
+        if not ip.startswith('127.'):
+            return ip
+    return '127.0.0.1'
+
+
+def fix_advertise_ip_later(proxy, args):
+    # If startup still ended up with a loopback advertised
+    # address (network not ready), keep retrying and re-announce
+    # once a LAN address is available.
+    while proxy.advertise_ip.startswith('127.'):
+        time.sleep(10)
+        if not proxy.upstream.fixed:
+            proxy.upstream.rediscover()
+        ip = detect_advertise_ip(proxy.upstream.cd_control)
+        if ip.startswith('127.'):
+            continue
+        proxy.advertise_ip = ip
+        if getattr(proxy, 'ssdp', None) is not None:
+            proxy.ssdp.advertise_ip = ip
+            proxy.ssdp.location = \
+                f'http://{ip}:{args.port}/description.xml'
+            proxy.ssdp.notify('ssdp:alive')
+            proxy.ssdp.last_notify = time.time()
+        log(f'advertised address corrected to {ip}; '
+            'SSDP alive re-sent')
+
+
+def detect_advertise_ipv6():
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    try:
+        sock.connect(('ff02::c', 1900, 0, 0))
+        return sock.getsockname()[0]
+    except OSError:
+        return None
     finally:
         sock.close()
 
@@ -2450,6 +4076,26 @@ def main():
                                    proxy.server_name(),
                                    bind_ip=args.ssdp_bind_ip)
         proxy.ssdp.start()
+    if advertise_ip.startswith('127.'):
+        log('advertised address is loopback; will retry '
+            'until a LAN address is available')
+        threading.Thread(target=fix_advertise_ip_later,
+                         args=(proxy, args),
+                         daemon=True).start()
+    if proxy.config.get('ipv6_enabled'):
+        try:
+            server6 = BoundedThreadingHTTPServer6(('::', args.port, 0, 0),
+                                                  Handler)
+            threading.Thread(target=server6.serve_forever,
+                             daemon=True).start()
+            advertise_ip6 = detect_advertise_ipv6()
+            log(f'IPv6 listening on http://[{advertise_ip6}]:{args.port}/')
+            if not args.no_ssdp and advertise_ip6:
+                proxy.ssdp6 = SsdpResponder6(
+                    advertise_ip6, args.port, proxy.server_name())
+                proxy.ssdp6.start()
+        except OSError as exc:
+            log(f'IPv6 unavailable: {exc}')
     try:
         server.serve_forever()
     except KeyboardInterrupt:
