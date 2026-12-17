@@ -68,8 +68,10 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.12.2'
+VERSION = '0.12.3'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.12.3: smartphone layout for the settings page
+# (two-column tabs, full-width inputs, wrapping entries).
 # v0.12.2: advertised address no longer derives from a
 # loopback upstream fallback at cold boot (host LAN address
 # fallback, plus retry/re-announce if still loopback).
@@ -2819,6 +2821,22 @@ padding:1em;background:#0a1f29}
 #playlistViewer pre{overflow:auto;max-height:24em;background:#07151c;
 padding:.8em;border-radius:.4em;white-space:pre-wrap}
 @media (max-width:640px){
+body{margin:.5em auto;padding:0 .6em;line-height:1.5}
+h1{font-size:1.25em}h2{font-size:1.05em;padding:.55em .7em}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:.35em}
+.tabs button{margin:0;padding:.6em .3em}
+button{padding:.55em .8em}
+input[type=text],input[type=password],select,textarea{
+width:100%;box-sizing:border-box}
+input[type=number]{width:100%;box-sizing:border-box}
+.entry{flex-wrap:wrap}
+.entry input{flex:1 1 100%}
+.form-grid3{grid-template-columns:1fr!important}
+.addon-cards{gap:.6em}
+.addon-card{width:calc(50% - .3em);box-sizing:border-box;padding:.7em}
+.addon-card img{width:72px;height:72px}
+#playlistViewer pre{font-size:.82em}
+#tab-tool .tool-section{padding:.8em}
 #tab-tool .form-grid,#tab-tool .form-grid3,#tab-tool .pair,
 #tab-tool .rule-head{grid-template-columns:1fr}}
 </style></head><body>
