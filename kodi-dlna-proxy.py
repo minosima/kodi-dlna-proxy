@@ -68,8 +68,17 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.14.7'
+VERSION = '0.17.0'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.17.0: Browse Filter restriction (filter1) is a
+# formal feature with an OFF switch in maintenance
+# settings for trouble cases; the gzip/lightening
+# verification modes were removed (fidata does not
+# display gzip Browse responses, and post-stripping
+# cost more than it saved).  Filter restriction asks
+# Kodi for only the listed DIDL properties, about
+# 24% smaller pages with no transform cost.
+# BrowseMetadata keeps the client's Filter.
 # v0.14.7: virtual-folder playlists resolve to Kodi's
 # actual playlist ObjectIDs (dummy folder browsed
 # directly, not only via root expand entries); fallback
@@ -435,6 +444,13 @@ def browse_response_body(result, returned, total, update_id):
             '</u:BrowseResponse></s:Body></s:Envelope>').encode('utf-8')
 
 
+
+FILTER_DIDL_FIELDS = (
+    'dc:title,upnp:class,upnp:artist,upnp:album,'
+    'dc:date,upnp:originalTrackNumber,upnp:publisher,'
+    'upnp:episodeSeason,upnp:artwork,upnp:albumArtURI,res')
+
+
 def decode_object_id(object_id):
     """Kodi ObjectID -> plain path (base64, or already plain)."""
     if '://' in object_id:
@@ -646,6 +662,7 @@ class Proxy:
                        'auto_max': None, 'auto_pages': None,
                        'playlist_dir': '~/.kodi/userdata/playlists/music',
                        'ipv6_enabled': False,
+                       'filter_didl_mode': 'off',
                        'kodi_restart_history': [],
                        'registered_addons': [],
                        'kodi_jsonrpc_port': 8080,
@@ -1432,6 +1449,20 @@ class Proxy:
             self._save_config()
         log(f'settings: saved name={name!r} entries={len(entries)}')
         self._announce()
+
+    def filter_didl_mode(self):
+        mode = str(self.config.get('filter_didl_mode') or 'off')
+        return mode if mode in ('off', 'filter1') else 'off'
+
+    def save_filter_didl_mode(self, mode):
+        mode = str(mode or 'off')
+        if mode not in ('off', 'filter1'):
+            raise ValueError('invalid filter DIDL mode')
+        with self.config_lock:
+            self.config['filter_didl_mode'] = mode
+            self._save_config()
+        log(f'settings: filter DIDL mode={mode}')
+        return {'filter_didl_mode': mode}
 
     def _announce(self):
         if self.ssdp is not None and self.ssdp.sock is not None:
@@ -2768,6 +2799,12 @@ class Proxy:
             args = dict(args)
             args['ObjectID'] = target
             return self.handle_browse(args, prefetch=prefetch, host=host)
+        if (self.filter_didl_mode() == 'filter1'
+                and args.get('BrowseFlag',
+                             'BrowseDirectChildren')
+                == 'BrowseDirectChildren'):
+            args = dict(args)
+            args['Filter'] = FILTER_DIDL_FIELDS
         flag = args.get('BrowseFlag', 'BrowseDirectChildren')
         filter_ = args.get('Filter', '*')
         start = int(args.get('StartingIndex') or 0)
@@ -3505,6 +3542,13 @@ input[type=number]{width:100%;box-sizing:border-box}
 <p><label><input type="checkbox" id="ipv6Enabled"> IPv6対応を有効にする（変更後はプロキシ再起動が必要）</label></p>
 <p><button class="primary" onclick="save()">設定を保存</button></p>
 
+<h2>DIDL Filter制限</h2>
+<p class="note">プロキシからKodiへ一覧を要求するとき、必要なメタデータ項目だけを指定（Filter制限）して、最初から小さい応答を受け取ります。VPN経由など転送量が効く場面で一覧表示が軽くなります。変更は即時反映され、再起動は不要です。表示・並び替え・キュー追加・再生に影響が出た場合は、無効に戻してください。</p>
+<p><label>Filter制限 <select id="filterDidlMode" onchange="saveFilterDidlMode()">
+<option value="off">無効</option>
+<option value="filter1">有効（制限1）</option>
+</select></label></p>
+
 <h2>プロキシ再起動</h2>
 <p class="note">設定を保存してからプロキシ自身を再起動します。再起動中は数秒間、閲覧と再生が止まります。</p>
 <p><button onclick="restartProxy()">プロキシを再起動</button></p>
@@ -3548,7 +3592,7 @@ async function load(){
   let c;try{c=await fetchJson('/settings/api/config');}catch(e){msg('設定の読み込みに失敗しました: '+e);return;}
   $('name').value=c.name||'';$('name').placeholder=c.default_name;
   entries=c.entries||[];pinned=c.pinned_entries||[];$('pinnedPages').value=c.pinned_pages??20;$('autoMax').value=c.auto_max??32;$('autoPages').value=c.auto_pages??20;renderEntries();renderPinned();
-  $('ipv6Enabled').checked=!!c.ipv6_enabled;renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
+  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'off';renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
   const ip=$('iconPreview');
   ip.style.display=c.icon?'block':'none';
   $('iconDropText').style.display=c.icon?'none':'';
@@ -3679,6 +3723,13 @@ async function save(){
       ipv6_enabled:$('ipv6Enabled').checked,pinned_entries:pinned,pinned_pages:+$('pinnedPages').value,auto_max:+$('autoMax').value,auto_pages:+$('autoPages').value})});
   msg(r.ok?'保存しました':'保存に失敗しました');
   return r.ok;
+}
+async function saveFilterDidlMode(){
+  const mode=$('filterDidlMode').value;
+  const r=await fetch('/settings/api/maintenance/filter-didl',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({mode})});
+  msg(r.ok?'DIDL Filter制限モードを保存しました（即時反映）':'保存に失敗しました');
 }
 async function restartProxy(){
   if(!confirm('設定を保存してプロキシを再起動します。再起動中は数秒間、閲覧と再生が止まります。よろしいですか？'))return;
@@ -4655,6 +4706,7 @@ class Handler(BaseHTTPRequestHandler):
                     'auto_pages', 20, 0, 50),
                 'ipv6_enabled': bool(
                     self.proxy.config.get('ipv6_enabled')),
+                'filter_didl_mode': self.proxy.filter_didl_mode(),
                 'version': VERSION,
                 'kodi_restart_history':
                     self.proxy.kodi_restart_history(),
@@ -4842,6 +4894,12 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/settings/api/maintenance/restart':
                     self.send_json({'ok': True})
                     self.proxy.schedule_restart()
+                    return
+                elif path == ('/settings/api/maintenance/'
+                              'filter-didl'):
+                    result = self.proxy.save_filter_didl_mode(
+                        json.loads(body or b'{}').get('mode'))
+                    self.send_json({'ok': True, **result})
                     return
                 elif path == '/settings/api/vfolders':
                     result = self.proxy.save_virtual_folders(
