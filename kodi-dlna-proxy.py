@@ -68,8 +68,14 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.14.6'
+VERSION = '0.14.7'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.14.7: virtual-folder playlists resolve to Kodi's
+# actual playlist ObjectIDs (dummy folder browsed
+# directly, not only via root expand entries); fallback
+# ID is special://profile/playlists/music/<path>, not
+# the nonexistent musicdb://playlists/<path>, and the
+# DIDL class is object.container.playlistContainer.
 # v0.14.6: Music/Video Library default folders with
 # show/hide toggle buttons above unclassified; Kodi
 # checkbox removed.
@@ -429,14 +435,21 @@ def browse_response_body(result, returned, total, update_id):
             '</u:BrowseResponse></s:Body></s:Envelope>').encode('utf-8')
 
 
-def object_kind(object_id):
-    """Classify an ObjectID without logging playlist or media names."""
+def decode_object_id(object_id):
+    """Kodi ObjectID -> plain path (base64, or already plain)."""
+    if '://' in object_id:
+        return object_id
     try:
         padded = object_id + '=' * (-len(object_id) % 4)
-        decoded = base64.b64decode(padded, validate=False).decode(
+        return base64.b64decode(padded, validate=False).decode(
             'utf-8', 'replace')
     except Exception:
-        return 'other'
+        return ''
+
+
+def object_kind(object_id):
+    """Classify an ObjectID without logging playlist or media names."""
+    decoded = decode_object_id(object_id)
     if 'playlists' in decoded or decoded.endswith('.xsp'):
         return 'playlists'
     match = re.match(r'musicdb://([a-z]+)/?', decoded)
@@ -448,7 +461,8 @@ def object_kind(object_id):
 
 
 KNOWN_SEGMENTS = {
-    'musicdb:', 'albums', 'artists', 'songs', 'genres', 'years',
+    'musicdb:', 'special:', 'library:', 'profile', 'music',
+    'playlists.xml', 'albums', 'artists', 'songs', 'genres', 'years',
     'playlists', 'singles', 'compilations', 'roles', 'sources',
     'discs', 'top100', 'recentlyaddedalbums', 'recentlyplayedalbums',
     'originalyear', 'albumartists', 'composers', 'conductors',
@@ -457,11 +471,8 @@ KNOWN_SEGMENTS = {
 
 def object_structure(object_id):
     """Redacted ObjectID path shape: known nodes only, names hidden."""
-    try:
-        padded = object_id + '=' * (-len(object_id) % 4)
-        decoded = base64.b64decode(padded, validate=False).decode(
-            'utf-8', 'replace')
-    except Exception:
+    decoded = decode_object_id(object_id)
+    if not decoded:
         return 'undecodable'
     parts = []
     for segment in decoded.split('/'):
@@ -1453,7 +1464,9 @@ class Proxy:
                 f'parentID="{html.escape(c.get("parent", "0"), quote=True)}" '
                 f'restricted="1"{count_attr} searchable="0">'
                 f'<dc:title>{html.escape(c["title"])}</dc:title>'
-                f'<upnp:class>object.container.storageFolder</upnp:class>')
+                '<upnp:class>'
+                f'{html.escape(c.get("class") or "object.container.storageFolder")}'
+                '</upnp:class>')
             if c.get('art'):
                 parts.append('<upnp:albumArtURI>'
                              f'{html.escape(c["art"])}'
@@ -1484,11 +1497,15 @@ class Proxy:
             self.expand_cache[object_id] = (time.time(), children)
         containers = []
         for child in children:
+            decoded = decode_object_id(child['object_id'])
             containers.append({
                 'id': child['object_id'],
                 'title': child['title'],
                 'art': child.get('art_url') or self._entry_art({}, host),
                 'child_count': child.get('child_count'),
+                'class': ('object.container.playlistContainer'
+                          if decoded.lower().endswith('.xsp')
+                          else 'object.container.storageFolder'),
             })
         return containers
 
@@ -1686,59 +1703,105 @@ class Proxy:
                     self.playlist_base(), tbn_path))})
         return catalog
 
-    def _resolved_playlist_containers(self, host):
-        """Map .xsp basename -> Kodi container, via expand entries."""
+    def _resolved_playlist_containers(self, host, wanted=None):
+        """Map .xsp basename -> Kodi's own container for it.
+
+        The dummy folder is browsed directly in Kodi, so this
+        does not depend on a root-menu expand entry existing
+        (the unified root menu no longer needs one).  Expand
+        entries are only a fallback.  Children are cached for
+        60 s by _expand_entry, failures included, so a Kodi
+        that rejects the direct path is not retried per Browse.
+        """
         resolved = {}
-        for entry in self.root_entries():
-            if not entry.get('expand'):
-                continue
+
+        def add(children):
+            for child in children:
+                decoded = decode_object_id(child['id'])
+                base = decoded.rsplit('/', 1)[-1]
+                if base.lower().endswith('.xsp'):
+                    resolved.setdefault(base, child)
+                resolved.setdefault('\x00' + child['title'], child)
+
+        def complete():
+            return bool(wanted) and all(
+                os.path.basename(item['path']) in resolved
+                or '\x00' + item['name'] in resolved
+                for item in wanted)
+
+        dummy = str(self.config.get('dummy_folder')
+                    or 'smart').strip('/')
+        for plain in (
+                f'special://profile/playlists/music/{dummy}/',
+                f'special://musicplaylists/{dummy}/'):
+            object_id = base64.b64encode(
+                plain.encode('utf-8')).decode('ascii')
             try:
-                for child in self._expand_entry(entry, host):
-                    try:
-                        decoded = base64.b64decode(
-                            child['id'] + '=' * (
-                                -len(child['id']) % 4)).decode(
-                                    'utf-8', 'replace')
-                    except Exception:
-                        decoded = ''
-                    base = decoded.rsplit('/', 1)[-1]
-                    if base.lower().endswith('.xsp'):
-                        resolved[base] = child
-                    resolved.setdefault(
-                        '\x00' + child['title'], child)
+                add(self._expand_entry(
+                    {'object_id': object_id}, host))
             except Exception as exc:
+                self.expand_cache[object_id] = (time.time(), [])
                 log(f'virtual folder resolve failed: {exc}')
+            if complete() or any(
+                    key.lower().endswith('.xsp')
+                    for key in resolved):
+                break
+        if not complete():
+            for entry in self.root_entries():
+                if not entry.get('expand'):
+                    continue
+                try:
+                    add(self._expand_entry(entry, host))
+                except Exception as exc:
+                    log(f'virtual folder resolve failed: {exc}')
+                if complete():
+                    break
         return resolved
 
-    def _playlist_container(self, item, resolved, host):
+    def _playlist_container(self, item, resolved, host,
+                            parent='0'):
         base = os.path.basename(item['path'])
         child = resolved.get(base) or resolved.get(
             '\x00' + item['name'])
-        if child:
-            return {'id': child['id'], 'title': item['name'],
-                    'art': child.get('art'),
-                    'child_count': child.get('child_count')}
-        object_id = base64.b64encode(
-            f"musicdb://playlists/{item['path']}".encode(
-                'utf-8')).decode('ascii')
         art = None
         if item.get('has_tbn') and host:
+            # Keep the .tbn image the user already sees; Kodi's
+            # own art URL can go stale across a Kodi restart.
             art = (f'http://{host}/settings/api/playlists/tbn'
                    f"?path={urllib.parse.quote(item['path'])}")
-        return {'id': object_id, 'title': item['name'],
-                'art': art or self._entry_art({}, host)}
+        if child:
+            return {'id': child['id'], 'parent': parent,
+                    'title': item['name'],
+                    'art': art or child.get('art'),
+                    'child_count': child.get('child_count'),
+                    'class': 'object.container.playlistContainer'}
+        # Kodi's own playlist ObjectID is the special:// path
+        # of the .xsp file (base64-encoded), as returned when
+        # browsing MUSIC > Playlists.  musicdb://playlists/...
+        # is not a path Kodi can browse: it returned no albums.
+        object_id = base64.b64encode(
+            ('special://profile/playlists/music/'
+             f"{item['path']}").encode('utf-8')).decode('ascii')
+        return {'id': object_id, 'parent': parent,
+                'title': item['name'],
+                'art': art or self._entry_art({}, host),
+                'class': 'object.container.playlistContainer'}
 
-    def virtual_folder_containers(self, folder_id, host):
+    def virtual_folder_containers(self, folder_id, host,
+                                  parent=None):
         folders = self.virtual_folders()
         catalog = {item['path']: item
                    for item in self.playlist_catalog()}
         assignments = self.virtual_assignments()
+        if parent is None:
+            parent = f'proxy:vfolder:{folder_id}'
         containers = []
         if folder_id != 'unclassified':
             for folder in folders:
                 if folder['parent_id'] == folder_id:
                     containers.append({
                         'id': f"proxy:vfolder:{folder['id']}",
+                        'parent': parent,
                         'title': folder['name'],
                         'art': self._virtual_folder_art(
                             folder, host)})
@@ -1755,10 +1818,17 @@ class Proxy:
         items = [catalog[path] for path in paths
                  if path in catalog]
         if items:
-            resolved = self._resolved_playlist_containers(host)
+            resolved = self._resolved_playlist_containers(
+                host, wanted=items)
+            found = sum(
+                1 for item in items
+                if os.path.basename(item['path']) in resolved
+                or '\x00' + item['name'] in resolved)
+            log(f'virtual folder playlists: {found}/{len(items)} '
+                'resolved to Kodi ObjectIDs')
             for item in items:
                 containers.append(self._playlist_container(
-                    item, resolved, host))
+                    item, resolved, host, parent=parent))
         return containers
 
     def virtual_folder_body(self, folder_id, start, count, host):
@@ -1821,7 +1891,7 @@ class Proxy:
                 if mode == 'expand':
                     containers.extend(
                         self.virtual_folder_containers(
-                            'unclassified', host))
+                            'unclassified', host, parent='0'))
                 else:
                     containers.append({
                         'id': 'proxy:vfolder:unclassified',
