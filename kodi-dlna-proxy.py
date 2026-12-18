@@ -68,8 +68,19 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.17.0'
+VERSION = '0.17.4'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.17.4: artist variations again include the
+# full-width-space form (kanji and kana/katakana);
+# jpFull had lost its full-width space in the
+# original tool, so only half-width was generated.
+# v0.17.3: save-complete toast above the Kodiへ保存
+# button, shown for 1 second, non-blocking.
+# v0.17.2: clear buttons are red and also sit beside
+# the 1. 音楽設定 heading.
+# v0.17.1: KODI tool gets a clear button (image and
+# inputs) and a live playlist-content preview that
+# updates as the form is edited.
 # v0.17.0: Browse Filter restriction (filter1) is a
 # formal feature with an OFF switch in maintenance
 # settings for trouble cases; the gzip/lightening
@@ -3432,7 +3443,7 @@ input[type=number]{width:100%;box-sizing:border-box}
 <h2>KODI Music Playlist Generator</h2>
 <p class="note">作成した .xsp と .tbn を、Kodiのプレイリストフォルダ配下へ保存します。</p>
 <section class="tool-section">
-<h2>1. 音楽設定</h2>
+<h2>1. 音楽設定 <button class="danger" onclick="clearPlaylistForm()">画像・入力をクリア</button></h2>
 <div class="form-grid">
 <label class="field">プレイリスト名
 <input type="text" id="playlistName" placeholder="例：Random 10 Songs"></label>
@@ -3477,7 +3488,10 @@ input[type=number]{width:100%;box-sizing:border-box}
 <label class="field">項目数（0で無制限）
 <input type="number" id="limitCount" value="0" min="0"></label>
 </div>
-<p><button class="primary" onclick="savePlaylistToKodi(false)">Kodiへ保存</button></p>
+<div id="saveToast" style="height:1.6em;pointer-events:none"></div>
+<p><button class="primary" onclick="savePlaylistToKodi(false)">Kodiへ保存</button>
+<button class="danger" onclick="clearPlaylistForm()">画像・入力をクリア</button></p>
+<p class="note">プレイリスト内容プレビュー（入力に合わせて自動更新）</p>
 <pre id="playlistPreview" style="white-space:pre-wrap"></pre>
 </section>
 <section class="tool-section">
@@ -4380,7 +4394,7 @@ function getFullVariations(text, allowReverse = false) {
 if (!text) return [];
 let results = new Set();
 const jpHalf = text.trim().replace(/ /g, ' ');
-const jpFull = text.trim().replace(/ /g, ' ');
+const jpFull = text.trim().replace(/ /g, '\u3000');
 [jpHalf, jpFull].forEach(t => {
 results.add(t);
 const katakana = t.replace(/[\u3041-\u3096]/g, m => String.fromCharCode(m.charCodeAt(0) + 0x60));
@@ -4445,7 +4459,7 @@ function buildXSP(){
   const field=row.querySelector('.field').value;const op=row.querySelector('.operator').value;
   if(field==='artist'){
    const v=new Set();const kanjiS=row.querySelector('.jpS').value.trim();const kanjiG=row.querySelector('.jpG').value.trim();
-   if(kanjiS||kanjiG){v.add((kanjiS+kanjiG).trim());v.add((kanjiS+' '+kanjiG).trim());}
+   if(kanjiS||kanjiG){v.add((kanjiS+kanjiG).trim());v.add((kanjiS+' '+kanjiG).trim());v.add((kanjiS+'\u3000'+kanjiG).trim());}
    const kanaS=row.querySelector('.kanaS').value.trim();const kanaG=row.querySelector('.kanaG').value.trim();
    if(kanaS||kanaG){getFullVariations((kanaS+' '+kanaG).trim(),true).forEach(x=>v.add(x));}
    row.querySelector('.rawList').value.split('\\n').forEach(val=>{const line=val.trim();if(line){if(/[ぁ-ん]/.test(line))getFullVariations(line,false).forEach(x=>v.add(x));else v.add(line);}});
@@ -4459,6 +4473,15 @@ function buildXSP(){
  xml+=`    <order direction="${$('orderDir').value}">${$('orderField').value}</order>\n</smartplaylist>`;
  return xml;
 }
+function updatePlaylistPreview(){try{$('playlistPreview').textContent=buildXSP();}catch(e){}}
+function clearPlaylistForm(){
+ $('playlistName').value='';$('mediaType').value='albums';
+ $('imageInput').value='';const img=$('imagePreview');img.removeAttribute('src');img.style.display='none';$('imageDropText').style.display='';
+ $('imgWidth').value=512;$('imgHeight').value=512;$('imgFormat').value='image/png';$('imgQuality').value=95;
+ $('rulesContainer').innerHTML='';addRule();
+ $('matchType').value='all';$('orderField').value='year';$('orderDir').value='descending';$('limitCount').value=0;
+ updatePlaylistPreview();msg('画像と入力をクリアしました');
+}
 async function makeTbnBase64(){
  const f=$('imageInput').files&&$('imageInput').files[0];if(!f)return null;
  const dataUrl=await new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(f);});
@@ -4468,6 +4491,13 @@ async function makeTbnBase64(){
  const blob=await new Promise(res=>canvas.toBlob(res,$('imgFormat').value,$('imgQuality').value/100));
  const buf=new Uint8Array(await blob.arrayBuffer());let bin='';buf.forEach(b=>bin+=String.fromCharCode(b));return btoa(bin);
 }
+let saveToastTimer=null;
+function showSaveToast(text,ok){
+ const t=$('saveToast');
+ t.innerHTML='<span style="display:inline-block;padding:.2em .8em;border-radius:.4em;color:#fff;background:'+(ok?'#2e8b57':'#b00020')+'">'+text+'</span>';
+ if(saveToastTimer)clearTimeout(saveToastTimer);
+ saveToastTimer=setTimeout(()=>{t.innerHTML='';},1000);
+}
 async function savePlaylistToKodi(overwrite){
  const name=$('playlistName').value.trim();if(!name){msg('プレイリスト名を入力してください');return;}
  const xml=buildXSP();$('playlistPreview').textContent=xml;
@@ -4476,6 +4506,7 @@ async function savePlaylistToKodi(overwrite){
  const result=await r.json().catch(()=>({}));
  if(result.exists&&result.exists.length){if(confirm('既存ファイルがあります: '+result.exists.join(', ')+'\\n上書きしますか？（バックアップを作成します）'))savePlaylistToKodi(true);return;}
  msg(r.ok?'Kodiへ保存しました: '+(result.saved||[]).join(', '):'保存に失敗しました: '+(result.error||r.status));
+ showSaveToast(r.ok?'保存完了':'保存失敗',r.ok);
 }
 
 async function deletePlaylistPaths(paths,label){
@@ -4587,7 +4618,7 @@ async function restorePlaylists(){
  loadPlaylistFiles();
 }
 load();
-try{addRule();setupPlaylistDrop();setupImageDrop();setupDropFrame($('iconDrop'),uploadIconFile);}catch(e){msg('KODIツール初期化エラー: '+e);}
+try{addRule();setupPlaylistDrop();setupImageDrop();const tool=$('tab-tool');['input','change','click'].forEach(ev=>tool.addEventListener(ev,()=>setTimeout(updatePlaylistPreview,0)));updatePlaylistPreview();setupDropFrame($('iconDrop'),uploadIconFile);}catch(e){msg('KODIツール初期化エラー: '+e);}
 </script></body></html>"""
 
 
