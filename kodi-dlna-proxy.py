@@ -68,8 +68,46 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.12.3'
+VERSION = '0.14.6'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.14.6: Music/Video Library default folders with
+# show/hide toggle buttons above unclassified; Kodi
+# checkbox removed.
+# v0.14.1: fix unclassified mode saving.
+# v0.14.0: unified root-menu management tab (one tree:
+# virtual folders, smart playlists, normal/expand entries,
+# Kodi entry, unclassified with show/hide/expand modes,
+# sort and move); dummy folder (default smart) scope.
+# v0.13.11: move/copy destination selection moved to the
+# top toolbar; playlists are always multi-selectable.
+# v0.13.10: folder gaps are not drop targets (head only);
+# undo/redo for drag-and-drop, up to 10 steps.
+# v0.13.9: この上に移動 bubble (double-size red text on
+# light blue) follows the dragged item as the drag image.
+# v0.13.8: drag-over target is light blue with a red-text
+# square bubble この上に移動.
+# v0.13.7: drop zone to move a virtual folder back out
+# to the top level.
+# v0.13.6: unclassified playlists show no drag handle and
+# a 並べ替えはできません note (sorting unsupported by design).
+# v0.13.5: drag-over target turns light red and shows
+# この上に移動.
+# v0.13.4: drag-and-drop move handles replace up/down
+# buttons in the virtual folder manager and root menu;
+# immediate-reflection note shortened as requested.
+# v0.13.3: square image frames everywhere (server icon,
+# KODI tool, virtual folder icons); root-menu edits save
+# immediately with a note saying so.
+# v0.13.2: manual up/down ordering and ascending/descending
+# sort inside virtual folders.
+# v0.13.1: multi-select in the virtual folder manager and
+# per-folder custom icons; tab renamed 仮想フォルダ管理ツール.
+# v0.13.0: virtual folders for smart playlists (proxy-side
+# classification only, shown in the root menu; collapsible
+# tree with drag-and-drop move/copy in the settings page).
+# v0.12.5: image drop frame halved to 160px per side.
+# v0.12.4: square image drag-and-drop frame in the KODI
+# tool image conversion section, with light-gray hint text.
 # v0.12.3: smartphone layout for the settings page
 # (two-column tabs, full-width inputs, wrapping entries).
 # v0.12.2: advertised address no longer derives from a
@@ -601,7 +639,17 @@ class Proxy:
                        'registered_addons': [],
                        'kodi_jsonrpc_port': 8080,
                        'kodi_jsonrpc_username': '',
-                       'kodi_jsonrpc_password': ''}
+                       'kodi_jsonrpc_password': '',
+                       'virtual_folders': [],
+                       'virtual_assignments': [], 'dummy_folder': 'smart',
+                       'unclassified_mode': 'show',
+                       'unclassified_sort': 'asc',
+                       'root_order': [], 'show_music_library': True,
+                       'show_video_library': True,
+                       'music_library_mode': 'head',
+                       'video_library_mode': 'head',
+                       'music_library_ui_pos': 'head',
+                       'video_library_ui_pos': 'head'}
         self.ssdp = None
         self.kodi_restart_lock = threading.Lock()
         self.kodi_restart_state = {'running': False}
@@ -1444,27 +1492,364 @@ class Proxy:
             })
         return containers
 
+    def virtual_folders(self):
+        folders = []
+        for folder in self.config.get('virtual_folders') or []:
+            if not isinstance(folder, dict):
+                continue
+            folder_id = str(folder.get('id') or '')
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', folder_id):
+                continue
+            folders.append({
+                'id': folder_id,
+                'name': str(folder.get('name') or 'フォルダ')[:128],
+                'parent_id': str(folder.get('parent_id') or ''),
+                'icon_file': str(folder.get('icon_file') or '')})
+        return folders[:512]
+
+    def virtual_assignments(self):
+        result = []
+        folder_ids = {f['id'] for f in self.virtual_folders()}
+        for item in self.config.get('virtual_assignments') or []:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get('path') or '')
+            folder_id = str(item.get('folder_id') or '')
+            if (not path.lower().endswith('.xsp')
+                    or folder_id not in folder_ids):
+                continue
+            if any(a['path'] == path
+                   and a['folder_id'] == folder_id
+                   for a in result):
+                continue
+            result.append({'path': path, 'folder_id': folder_id})
+        return result[:4096]
+
+    def virtual_folder_icon_path(self, folder):
+        name = folder.get('icon_file') or ''
+        if not re.fullmatch(r'vfolder-[A-Za-z0-9_-]+\.(png|jpg)',
+                            name):
+            return None
+        path = os.path.join(os.path.dirname(self.config_path),
+                            'vfolder-icons', name)
+        return path if os.path.exists(path) else None
+
+    def set_virtual_folder_icon(self, folder_id, data):
+        dims = image_dimensions(data)
+        if not dims:
+            raise ValueError('PNG or JPEG image required')
+        ext = 'png' if dims[0] == 'image/png' else 'jpg'
+        with self.config_lock:
+            folders = self.config.get('virtual_folders') or []
+            target = None
+            for folder in folders:
+                if str(folder.get('id') or '') == folder_id:
+                    target = folder
+            if target is None:
+                raise ValueError('folder not found')
+            icon_dir = os.path.join(
+                os.path.dirname(self.config_path), 'vfolder-icons')
+            os.makedirs(icon_dir, exist_ok=True)
+            for old_ext in ('png', 'jpg'):
+                old = os.path.join(
+                    icon_dir, f'vfolder-{folder_id}.{old_ext}')
+                if old_ext != ext and os.path.exists(old):
+                    os.remove(old)
+            name = f'vfolder-{folder_id}.{ext}'
+            with open(os.path.join(icon_dir, name), 'wb') as fh:
+                fh.write(data)
+            target['icon_file'] = name
+            self._save_config()
+        log('settings: virtual folder icon updated')
+        return {'ok': True, 'icon_file': name}
+
+    def delete_virtual_folder_icon(self, folder_id):
+        with self.config_lock:
+            for folder in self.config.get('virtual_folders') or []:
+                if str(folder.get('id') or '') == folder_id:
+                    path = self.virtual_folder_icon_path(folder)
+                    if path:
+                        os.remove(path)
+                    folder['icon_file'] = ''
+            self._save_config()
+        return {'ok': True}
+
+    def _virtual_folder_art(self, folder, host):
+        if host and self.virtual_folder_icon_path(folder):
+            return (f'http://{host}/settings/api/vfolders/icon'
+                    f"?id={urllib.parse.quote(folder['id'])}")
+        return self._entry_art({}, host)
+
+    def save_virtual_folders(self, data):
+        folders = []
+        for folder in (data.get('folders') or [])[:512]:
+            if not isinstance(folder, dict):
+                continue
+            folder_id = str(folder.get('id') or '')
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', folder_id):
+                continue
+            if any(f['id'] == folder_id for f in folders):
+                continue
+            folders.append({
+                'id': folder_id,
+                'name': str(folder.get('name') or 'フォルダ')[:128],
+                'parent_id': str(folder.get('parent_id') or ''),
+                'icon_file': str(folder.get('icon_file') or '')})
+        folder_ids = {f['id'] for f in folders}
+        for folder in folders:
+            if folder['parent_id'] not in folder_ids:
+                folder['parent_id'] = ''
+        assignments = []
+        for item in (data.get('assignments') or [])[:4096]:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get('path') or '')
+            folder_id = str(item.get('folder_id') or '')
+            if (not path.lower().endswith('.xsp')
+                    or '..' in path.split('/')
+                    or folder_id not in folder_ids):
+                continue
+            if any(a['path'] == path
+                   and a['folder_id'] == folder_id
+                   for a in assignments):
+                continue
+            assignments.append({'path': path,
+                                'folder_id': folder_id})
+        with self.config_lock:
+            self.config['virtual_folders'] = folders
+            self.config['virtual_assignments'] = assignments
+            if 'root_order' in data:
+                self.config['root_order'] = [
+                    str(x)[:512]
+                    for x in (data.get('root_order') or [])][:1024]
+            if data.get('unclassified_mode') in (
+                    'show', 'hide', 'expand'):
+                self.config['unclassified_mode'] = data[
+                    'unclassified_mode']
+            if data.get('unclassified_sort') in ('asc', 'desc'):
+                self.config['unclassified_sort'] = data[
+                    'unclassified_sort']
+            if 'show_music_library' in data:
+                self.config['show_music_library'] = bool(
+                    data.get('show_music_library'))
+            if 'show_video_library' in data:
+                self.config['show_video_library'] = bool(
+                    data.get('show_video_library'))
+            for key in ('music_library_mode',
+                        'video_library_mode'):
+                if data.get(key) in ('head', 'tail', 'hide'):
+                    self.config[key] = data[key]
+                    if data[key] in ('head', 'tail'):
+                        self.config[key.replace(
+                            '_mode', '_ui_pos')] = data[key]
+            dummy = str(data.get('dummy_folder') or '').strip()
+            if dummy and '/' not in dummy and dummy not in (
+                    '.', '..'):
+                self.config['dummy_folder'] = dummy[:128]
+            self._save_config()
+        log(f'settings: virtual folders {len(folders)}, '
+            f'assignments {len(assignments)}')
+        return {'folders': folders, 'assignments': assignments,
+                'root_order': self.config.get('root_order') or [],
+                'unclassified_mode': self.config.get(
+                    'unclassified_mode') or 'show',
+                'unclassified_sort': self.config.get(
+                    'unclassified_sort') or 'asc',
+                'dummy_folder': self.config.get(
+                    'dummy_folder') or 'smart'}
+
+    def playlist_catalog(self):
+        catalog = []
+        dummy = str(self.config.get('dummy_folder')
+                    or 'smart').strip('/')
+        for item in self.playlist_files():
+            parts = item['path'].split('/')
+            if len(parts) != 2 or parts[0] != dummy:
+                continue
+            if not item['path'].lower().endswith('.xsp'):
+                continue
+            name = os.path.splitext(
+                os.path.basename(item['path']))[0]
+            try:
+                viewed = self.view_playlist_file(item['path'])
+                match = re.search(r'<name>(.*?)</name>',
+                                  viewed['content'], re.S)
+                if match:
+                    name = html.unescape(match.group(1)).strip() \
+                        or name
+            except Exception:
+                pass
+            tbn_path = item['path'][:-4] + '.tbn'
+            catalog.append({
+                'path': item['path'], 'name': name,
+                'has_tbn': os.path.isfile(os.path.join(
+                    self.playlist_base(), tbn_path))})
+        return catalog
+
+    def _resolved_playlist_containers(self, host):
+        """Map .xsp basename -> Kodi container, via expand entries."""
+        resolved = {}
+        for entry in self.root_entries():
+            if not entry.get('expand'):
+                continue
+            try:
+                for child in self._expand_entry(entry, host):
+                    try:
+                        decoded = base64.b64decode(
+                            child['id'] + '=' * (
+                                -len(child['id']) % 4)).decode(
+                                    'utf-8', 'replace')
+                    except Exception:
+                        decoded = ''
+                    base = decoded.rsplit('/', 1)[-1]
+                    if base.lower().endswith('.xsp'):
+                        resolved[base] = child
+                    resolved.setdefault(
+                        '\x00' + child['title'], child)
+            except Exception as exc:
+                log(f'virtual folder resolve failed: {exc}')
+        return resolved
+
+    def _playlist_container(self, item, resolved, host):
+        base = os.path.basename(item['path'])
+        child = resolved.get(base) or resolved.get(
+            '\x00' + item['name'])
+        if child:
+            return {'id': child['id'], 'title': item['name'],
+                    'art': child.get('art'),
+                    'child_count': child.get('child_count')}
+        object_id = base64.b64encode(
+            f"musicdb://playlists/{item['path']}".encode(
+                'utf-8')).decode('ascii')
+        art = None
+        if item.get('has_tbn') and host:
+            art = (f'http://{host}/settings/api/playlists/tbn'
+                   f"?path={urllib.parse.quote(item['path'])}")
+        return {'id': object_id, 'title': item['name'],
+                'art': art or self._entry_art({}, host)}
+
+    def virtual_folder_containers(self, folder_id, host):
+        folders = self.virtual_folders()
+        catalog = {item['path']: item
+                   for item in self.playlist_catalog()}
+        assignments = self.virtual_assignments()
+        containers = []
+        if folder_id != 'unclassified':
+            for folder in folders:
+                if folder['parent_id'] == folder_id:
+                    containers.append({
+                        'id': f"proxy:vfolder:{folder['id']}",
+                        'title': folder['name'],
+                        'art': self._virtual_folder_art(
+                            folder, host)})
+            paths = [a['path'] for a in assignments
+                     if a['folder_id'] == folder_id]
+        else:
+            assigned = {a['path'] for a in assignments}
+            paths = [path for path in catalog
+                     if path not in assigned]
+            paths.sort(
+                key=lambda path: catalog[path]['name'],
+                reverse=self.config.get(
+                    'unclassified_sort') == 'desc')
+        items = [catalog[path] for path in paths
+                 if path in catalog]
+        if items:
+            resolved = self._resolved_playlist_containers(host)
+            for item in items:
+                containers.append(self._playlist_container(
+                    item, resolved, host))
+        return containers
+
+    def virtual_folder_body(self, folder_id, start, count, host):
+        containers = self.virtual_folder_containers(
+            folder_id, host)
+        total = len(containers)
+        page = (containers[start:start + count]
+                if count > 0 else containers[start:])
+        return browse_response_body(
+            self._container_didl(page), len(page), total, '0')
+
     def root_menu_body(self, start, count, host):
         entries = self.root_entries()
-        containers = []
+        folders = [f for f in self.virtual_folders()
+                   if not f['parent_id']]
+        mode = self.config.get('unclassified_mode') or 'show'
+        assigned = {a['path']
+                    for a in self.virtual_assignments()}
+        has_unclassified = any(
+            item['path'] not in assigned
+            for item in self.playlist_catalog())
+        nodes = {}
+        for folder in folders:
+            nodes[f"vf:{folder['id']}"] = ('vfolder', folder)
         for i, entry in enumerate(entries):
-            if entry.get('expand'):
-                try:
-                    containers.extend(self._expand_entry(entry, host))
+            key = (f"entry:{entry['object_id']}|"
+                   f"{1 if entry.get('expand') else 0}")
+            nodes[key] = ('entry', (i, entry))
+        if folders or has_unclassified:
+            nodes['unclassified'] = ('unclassified', None)
+        library_modes = {
+            'music': self.config.get('music_library_mode')
+            or 'head',
+            'video': self.config.get('video_library_mode')
+            or 'head'}
+        order = [key for key in
+                 (self.config.get('root_order') or [])
+                 if key in nodes]
+        for key in nodes:
+            if key not in order:
+                order.append(key)
+        head = [key for key in ('music', 'video')
+                if library_modes[key] == 'head']
+        tail = [key for key in ('music', 'video')
+                if library_modes[key] == 'tail']
+        order = head + order + tail
+        nodes['music'] = ('music', None)
+        nodes['video'] = ('video', None)
+        containers = []
+        for key in order:
+            kind, value = nodes[key]
+            if kind == 'vfolder':
+                containers.append({
+                    'id': f"proxy:vfolder:{value['id']}",
+                    'title': value['name'],
+                    'art': self._virtual_folder_art(value, host)})
+            elif kind == 'unclassified':
+                if not has_unclassified or mode == 'hide':
                     continue
-                except Exception as exc:
-                    log(f'root menu expansion failed: {exc}')
-            containers.append({
-                'id': f'proxy:entry:{i}',
-                'title': entry.get('name') or 'Entry',
-                'art': self._entry_art(entry, host),
-                'child_count': entry.get('child_count'),
-            })
-        if self.config.get('show_kodi_entry'):
-            containers.append({'id': 'proxy:root', 'title': 'Kodi',
-                               'art': self._entry_art({}, host)})
+                if mode == 'expand':
+                    containers.extend(
+                        self.virtual_folder_containers(
+                            'unclassified', host))
+                else:
+                    containers.append({
+                        'id': 'proxy:vfolder:unclassified',
+                        'title': '未分類',
+                        'art': self._entry_art({}, host)})
+            elif kind in ('music', 'video'):
+                containers.append({
+                    'id': f'proxy:{kind}',
+                    'title': ('Music Library' if kind == 'music'
+                              else 'Video Library'),
+                    'art': self._entry_art({}, host)})
+            else:
+                i, entry = value
+                if entry.get('expand'):
+                    try:
+                        containers.extend(
+                            self._expand_entry(entry, host))
+                        continue
+                    except Exception as exc:
+                        log(f'root menu expansion failed: {exc}')
+                containers.append({
+                    'id': f'proxy:entry:{i}',
+                    'title': entry.get('name') or 'Entry',
+                    'art': self._entry_art(entry, host),
+                    'child_count': entry.get('child_count')})
         total = len(containers)
-        page = containers[start:start + count] if count > 0 else containers[start:]
+        page = (containers[start:start + count]
+                if count > 0 else containers[start:])
         return browse_response_body(
             self._container_didl(page), len(page), total, '0')
 
@@ -1473,6 +1858,21 @@ class Proxy:
             container = {'id': '0', 'parent': '-1',
                          'title': self.server_name(),
                          'art': self._entry_art({}, host)}
+        elif object_id.startswith('proxy:vfolder:'):
+            folder_id = object_id.rsplit(':', 1)[1]
+            title = '未分類'
+            for folder in self.virtual_folders():
+                if folder['id'] == folder_id:
+                    title = folder['name']
+            container = {'id': object_id, 'title': title,
+                         'art': self._entry_art({}, host)}
+        elif object_id in ('proxy:music', 'proxy:video'):
+            container = {
+                'id': object_id,
+                'title': ('Music Library'
+                          if object_id == 'proxy:music'
+                          else 'Video Library'),
+                'art': self._entry_art({}, host)}
         elif object_id == 'proxy:root':
             container = {'id': object_id, 'title': 'Kodi',
                          'art': self._entry_art({}, host)}
@@ -2263,18 +2663,35 @@ class Proxy:
         """Coalesce duplicate in-flight requests; prefetch next pages."""
         object_id = args.get('ObjectID', '0')
         flag0 = args.get('BrowseFlag', 'BrowseDirectChildren')
-        if object_id == '0' and self.root_entries():
+        if object_id == '0' and (self.root_entries()
+                                 or self.virtual_folders()
+                                 or self.playlist_catalog()):
             if flag0 == 'BrowseMetadata':
                 return self.synthetic_metadata_body('0', host)
             start0 = int(args.get('StartingIndex') or 0)
             count0 = int(args.get('RequestedCount') or 0)
             log('Browse root menu')
             return self.root_menu_body(start0, count0, host)
-        if object_id == 'proxy:root' or object_id.startswith('proxy:entry:'):
+        if object_id.startswith('proxy:vfolder:'):
+            if flag0 == 'BrowseMetadata':
+                return self.synthetic_metadata_body(object_id, host)
+            folder_id = object_id.rsplit(':', 1)[1]
+            start0 = int(args.get('StartingIndex') or 0)
+            count0 = int(args.get('RequestedCount') or 0)
+            log('Browse virtual folder')
+            return self.virtual_folder_body(
+                folder_id, start0, count0, host)
+        if object_id in ('proxy:root', 'proxy:music', 'proxy:video') or object_id.startswith('proxy:entry:'):
             if flag0 == 'BrowseMetadata':
                 return self.synthetic_metadata_body(object_id, host)
             if object_id == 'proxy:root':
                 target = '0'
+            elif object_id == 'proxy:music':
+                target = base64.b64encode(
+                    b'musicdb://').decode('ascii')
+            elif object_id == 'proxy:video':
+                target = base64.b64encode(
+                    b'videodb://').decode('ascii')
             else:
                 index = int(object_id.rsplit(':', 1)[1])
                 target = self.root_entries()[index]['object_id']
@@ -2790,6 +3207,21 @@ background:#0a1f29;text-align:center;width:10em}
 .addon-card img{width:96px;height:96px;object-fit:contain;display:block;margin:0 auto}
 .addon-card .addon-name{margin:.6em 0;word-break:break-all}
 .addon-list-icon{width:32px;height:32px;object-fit:contain;vertical-align:middle;margin:0 .4em}
+.vf-folder{border:1px solid #1d5b6b;border-radius:.5em;padding:.5em .7em;margin:.4em 0;background:#0a1f29}
+.vf-folder.dragover{border-color:#35c4d8;background:#0e7c86}
+.drop-target{background:#bfe8f2!important;border-color:#35c4d8!important;position:relative}
+.drag-bubble{position:absolute;left:-9999px;top:-9999px;
+background:#e3f6fb;color:#d32f2f;border:2px solid #d32f2f;border-radius:.2em;
+padding:.2em .5em;font-size:1.6rem;font-weight:bold;white-space:nowrap}
+.vf-children{margin-left:1.2em}
+.vf-playlist{padding:.35em .5em;margin:.25em 0;border:1px solid #1d5b6b;border-radius:.4em;background:#081c26;cursor:grab}
+.vf-playlist.selected{border-color:#35c4d8;background:#0e7c86}
+.vf-head{display:flex;gap:.35em;align-items:center;flex-wrap:wrap}
+.big-btn{font-size:1.15em;padding:.7em 1.4em}
+.move-btn{background:#b03030!important}
+.copy-btn{background:#2e8b57!important}
+.move-btn.added,.copy-btn.added{outline:3px solid #fff}
+.vf-head .vf-name{font-weight:bold}
 #msg{color:#35c4d8;font-weight:bold}
 .tabs{margin:1em 0}.tab{display:none}.tab.active{display:block}
 button.tabbtn.active{background:#0e7c86;border-color:#35c4d8}
@@ -2810,6 +3242,17 @@ gap:1em}
 #tab-tool label.field input,#tab-tool label.field select{width:100%;
 box-sizing:border-box;margin-top:.3em}
 #tab-tool input[type=range]{width:100%}
+.image-drop{width:min(128px,100%);aspect-ratio:1/1;
+border:2px dashed #5b7d88;border-radius:.6em;background:#0a1f29;
+display:flex;align-items:center;justify-content:center;
+text-align:center;cursor:pointer;overflow:hidden;margin:.6em 0;
+position:relative}
+.image-drop.small{width:88px;margin:0}
+.image-drop.dragover{border-color:#35c4d8;background:#0e7c86}
+.image-drop .placeholder{color:#9aa7ad;padding:.4em;
+font-size:.68rem;line-height:1.35}
+.image-drop.small .placeholder{font-size:.58rem;padding:.25em}
+.image-drop img{width:100%;height:100%;object-fit:contain}
 #tab-tool .rule-head{display:grid;grid-template-columns:1fr 1fr auto;
 gap:.6em;align-items:center}
 #tab-tool .rule-head select{width:100%;box-sizing:border-box}
@@ -2842,37 +3285,27 @@ input[type=number]{width:100%;box-sizing:border-box}
 </style></head><body>
 <h1>Kodi DLNA Proxy 設定</h1>
 <p id="msg"></p>
-<p class="tabs"><button class="tabbtn active" id="tabbtn-main" onclick="showTab('main')">サーバー／ルートメニュー</button>
+<p class="tabs"><button class="tabbtn active" id="tabbtn-main" onclick="showTab('main')">サーバー</button>
 <button class="tabbtn" id="tabbtn-cache" onclick="showTab('cache')">プロキシキャッシュ設定</button>
 <button class="tabbtn" id="tabbtn-tool" onclick="showTab('tool')">KODIツール</button>
+<button class="tabbtn" id="tabbtn-vfolder" onclick="showTab('vfolder')">ルートメニュー管理</button>
 <button class="tabbtn" id="tabbtn-addon" onclick="showTab('addon')">KODIアドオン実行</button>
 <button class="tabbtn" id="tabbtn-maintenance" onclick="showTab('maintenance')">メンテナンス</button>
 <button class="tabbtn" id="tabbtn-shutdown" onclick="showTab('shutdown')">システムシャットダウン</button></p>
 <div class="tab active" id="tab-main">
 
 <h2>サーバー名とアイコン</h2>
-<p>名前: <input type="text" id="name" placeholder="(空欄で既定名)"></p>
-<p>アイコン: <img id="iconPreview" alt="">
-<input type="file" id="iconFile" accept="image/png,image/jpeg">
-<button onclick="uploadIcon()">アップロード</button>
-<button class="danger" onclick="deleteIcon()">削除</button></p>
+<p>名前: <input type="text" id="name" placeholder="(空欄で既定名)" onchange="save()"></p>
+<p>アイコン:</p>
+<div class="image-drop" id="iconDrop">
+<span class="placeholder" id="iconDropText">ドラッグ＆ドロップ・クリックして選択も可能</span>
+<img id="iconPreview" alt="" style="display:none">
+</div>
+<input type="file" id="iconFile" accept="image/png,image/jpeg" style="display:none">
+<p><button class="danger" onclick="deleteIcon()">アイコンを削除</button></p>
 <p class="note">PNG/JPEG、正方形推奨。DLNAクライアントアプリ（fidata等）への反映には、サーバーの再選択や
 アプリの再起動が必要な場合があります。</p>
 
-<h2>ルートメニュー</h2>
-<p class="note">DLNAクライアントアプリ（fidata等）でこのサーバーを開いたときに並ぶ項目です。
-空のときは従来通りKodiのルート（MUSIC/VIDEO）が表示されます。
-「Kodi」項目（従来のMUSIC/VIDEOへの入口）は下のチェックで
-表示できます。</p>
-<p><label><input type="checkbox" id="showKodi">
-「Kodi」項目を表示する</label></p>
-<div id="entries"></div>
-<p><button class="primary" onclick="save()">設定を保存</button></p>
-
-<h2>項目を追加（Kodiの階層から選ぶ）</h2>
-<p class="crumb" id="crumb"></p>
-<p><button onclick="addAll()">このフォルダ配下を全て追加</button></p>
-<div id="picker">読み込み中…</div>
 </div>
 <div class="tab" id="tab-cache">
 <h2>プロキシキャッシュ設定</h2>
@@ -2904,8 +3337,11 @@ input[type=number]{width:100%;box-sizing:border-box}
 </section>
 <section class="tool-section">
 <h2>1.5 画像変換設定</h2>
-<p><input type="file" id="imageInput" accept="image/*" onchange="previewPlaylistImage(this)">
-<img id="imagePreview" alt="" style="max-width:96px;max-height:96px;vertical-align:middle"></p>
+<div class="image-drop" id="imageDrop" title="クリックして画像を選択">
+<span class="placeholder" id="imageDropText">ドラッグ＆ドロップ・クリックして選択も可能</span>
+<img id="imagePreview" alt="" style="display:none">
+</div>
+<input type="file" id="imageInput" accept="image/*" onchange="previewPlaylistImage(this)" style="display:none">
 <div class="form-grid3">
 <label class="field">幅 px
 <input type="number" id="imgWidth" value="512" min="1" max="4096"></label>
@@ -2951,6 +3387,28 @@ input[type=number]{width:100%;box-sizing:border-box}
 <div id="playlistViewer"></div>
 </section>
 <canvas id="playlistCanvas" style="display:none"></canvas>
+</div>
+
+<div class="tab" id="tab-vfolder">
+<h2>ルートメニュー管理</h2>
+<p class="note">スマートプレイリストの保存先は変えず、プロキシのルートメニュー表示だけを分類します。プレイリストをフォルダへドラッグ＆ドロップで移動できます。プレイリストは常時複数選択できます。選んでから上部の「移動先を選択」「コピー先を選択」を押し、フォルダを選ぶと実行されます。どのフォルダにも入っていないものは「未分類」に集まります。</p>
+<p><button class="big-btn" onclick="loadVirtualFolders()">再読み込み</button>
+<button id="vfolderMoveDestBtn" class="big-btn move-btn" onclick="vfSelectDestination('move')">移動先を選択</button>
+<button id="vfolderCopyDestBtn" class="big-btn copy-btn" onclick="vfSelectDestination('copy')">コピー先を選択</button>
+<span id="vfolderSelCount" class="note"></span></p>
+<p><button class="undoBtn" onclick="undoDrag()">戻る</button>
+<button class="redoBtn" onclick="redoDrag()">進む</button>
+<span class="note">ドラッグ＆ドロップ操作を10ステップまで戻せます</span></p>
+<p>ダミーフォルダ名: <input type="text" id="dummyFolder" value="smart" onchange="vfSaveRootSettings()">
+<span class="note">Kodi標準のプレイリストフォルダ配下。対象はこのフォルダ内のスマートプレイリストのみです</span></p>
+<p>未分類の表示: <select id="unclassifiedMode" onchange="vfSaveRootSettings()">
+<option value="show">表示</option><option value="hide">非表示</option>
+<option value="expand">ルート直下展開表示</option></select></p>
+<div id="vfolderRootDrop" class="vf-folder" style="text-align:center">
+<span class="note">フォルダをここへドラッグ＆ドロップすると、フォルダ外（最上位）へ移動します</span>
+</div>
+<div id="vfolderTree">未読み込み</div>
+<div id="entries" style="display:none"></div>
 </div>
 
 <div class="tab" id="tab-addon">
@@ -3006,7 +3464,7 @@ input[type=number]{width:100%;box-sizing:border-box}
 window.addEventListener('error',e=>{const m=document.getElementById('msg');if(m)m.textContent='画面エラー: '+e.message;});
 let entries=[], pinned=[], stack=[{id:'0',title:'Kodi ルート'}], stack2=[{id:'0',title:'Kodi ルート'}], pickerData=null, picker2Data=null;
 let picker2Loaded=false;
-function showTab(name){document.querySelectorAll('.tab').forEach(e=>e.classList.remove('active'));document.querySelectorAll('.tabbtn').forEach(e=>e.classList.remove('active'));$('tab-'+name).classList.add('active');$('tabbtn-'+name).classList.add('active');if(name==='cache'&&!picker2Loaded){picker2Loaded=true;showPicker2();}if(name==='tool')loadPlaylistFiles();}
+function showTab(name){document.querySelectorAll('.tab').forEach(e=>e.classList.remove('active'));document.querySelectorAll('.tabbtn').forEach(e=>e.classList.remove('active'));$('tab-'+name).classList.add('active');$('tabbtn-'+name).classList.add('active');if(name==='cache'&&!picker2Loaded){picker2Loaded=true;showPicker2();}if(name==='tool')loadPlaylistFiles();if(name==='vfolder')loadVirtualFolders();}
 const $=id=>document.getElementById(id);
 async function fetchJson(url,options){const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),20000);try{const r=await fetch(url,{...(options||{}),signal:ctl.signal});return await r.json();}finally{clearTimeout(timer);}}
 function msg(t){$('msg').textContent=t;}
@@ -3017,28 +3475,81 @@ function renderKodiRestartHistory(history){
     :'直近のKodi再起動時間: 履歴はまだありません';
 }
 async function load(){
-  let c;try{c=await fetchJson('/settings/api/config');}catch(e){msg('設定の読み込みに失敗しました: '+e);$('picker').textContent='読み込み失敗';return;}
+  let c;try{c=await fetchJson('/settings/api/config');}catch(e){msg('設定の読み込みに失敗しました: '+e);return;}
   $('name').value=c.name||'';$('name').placeholder=c.default_name;
   entries=c.entries||[];pinned=c.pinned_entries||[];$('pinnedPages').value=c.pinned_pages??20;$('autoMax').value=c.auto_max??32;$('autoPages').value=c.auto_pages??20;renderEntries();renderPinned();
-  $('showKodi').checked=!!c.show_kodi_entry;$('ipv6Enabled').checked=!!c.ipv6_enabled;renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
-  $('iconPreview').src=c.icon?('/icon.png?'+Date.now()):'';
-  $('iconPreview').onerror=()=>{$('iconPreview').src='/icon.jpg?'+Date.now();};
-  showPicker();
+  $('ipv6Enabled').checked=!!c.ipv6_enabled;renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
+  const ip=$('iconPreview');
+  ip.style.display=c.icon?'block':'none';
+  $('iconDropText').style.display=c.icon?'none':'';
+  ip.onerror=()=>{ip.src='/icon.jpg?'+Date.now();ip.onerror=null;};
+  ip.src=c.icon?('/icon.png?'+Date.now()):'';
 }
 function renderPinned(){
   $('pinned').innerHTML='';
   pinned.forEach((e,i)=>{const d=document.createElement('div');d.className='entry';d.appendChild(document.createTextNode(e.name));const b=document.createElement('button');b.textContent='削除';b.className='danger';b.onclick=()=>{pinned.splice(i,1);renderPinned();if(picker2Data)renderPicker2();};d.appendChild(b);$('pinned').appendChild(d);});
   if(!pinned.length)$('pinned').textContent='（固定なし）';
 }
+function setDragBubble(e){
+ const el=document.createElement('div');el.className='drag-bubble';
+ el.textContent='この上に移動';document.body.appendChild(el);
+ try{e.dataTransfer.setDragImage(el,-12,-12);}catch(err){}
+ setTimeout(()=>el.remove(),0);
+}
+let dragUndoStack=[],dragRedoStack=[];
+function dragSnapshot(){return JSON.stringify({entries,vfFolders,vfAssignments,rootOrder});}
+function pushDragHistory(){
+ dragUndoStack.push(dragSnapshot());
+ if(dragUndoStack.length>10)dragUndoStack.shift();
+ dragRedoStack=[];updateUndoButtons();
+}
+function updateUndoButtons(){
+ document.querySelectorAll('.undoBtn').forEach(b=>b.disabled=!dragUndoStack.length);
+ document.querySelectorAll('.redoBtn').forEach(b=>b.disabled=!dragRedoStack.length);
+}
+async function applyDragSnapshot(text){
+ const state=JSON.parse(text);
+ entries=state.entries||[];vfFolders=state.vfFolders||[];vfAssignments=state.vfAssignments||[];rootOrder=state.rootOrder||[];
+ renderEntries();renderVirtualTree();
+ await save();
+ const r=await fetch('/settings/api/vfolders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folders:vfFolders,assignments:vfAssignments,root_order:rootOrder,unclassified_mode:$('unclassifiedMode').value,unclassified_sort:unclassifiedSort,dummy_folder:$('dummyFolder').value})});
+ const data=await r.json().catch(()=>({}));
+ if(r.ok&&data.ok){vfFolders=data.folders;vfAssignments=data.assignments;renderVirtualTree();}
+ updateUndoButtons();
+}
+async function undoDrag(){
+ if(!dragUndoStack.length)return;
+ dragRedoStack.push(dragSnapshot());
+ await applyDragSnapshot(dragUndoStack.pop());
+ msg('戻しました');
+}
+async function redoDrag(){
+ if(!dragRedoStack.length)return;
+ dragUndoStack.push(dragSnapshot());
+ await applyDragSnapshot(dragRedoStack.pop());
+ msg('進めました');
+}
 function renderEntries(){
   $('entries').innerHTML='';
   entries.forEach((e,i)=>{
     const d=document.createElement('div');d.className='entry';
     const inp=document.createElement('input');inp.value=e.name;
-    inp.oninput=()=>entries[i].name=inp.value;d.appendChild(inp);
+    inp.oninput=()=>entries[i].name=inp.value;inp.onchange=()=>save();d.appendChild(inp);
     if(e.expand)d.appendChild(document.createTextNode('（配下を自動展開）'));
-    [['↑',()=>move(i,-1)],['↓',()=>move(i,1)],
-     ['削除',()=>{entries.splice(i,1);renderEntries();}]].forEach(([t,f])=>{
+    const handle=document.createElement('button');
+    handle.textContent='ドラッグ＆ドロップで移動';handle.draggable=true;
+    handle.ondragstart=e=>{e.dataTransfer.setData('text/plain',JSON.stringify({kind:'entry',index:i}));setDragBubble(e);};
+    d.appendChild(handle);
+    d.ondragover=e=>{e.preventDefault();d.classList.add('drop-target');};
+    d.ondragleave=()=>d.classList.remove('drop-target');
+    d.ondrop=e=>{e.preventDefault();d.classList.remove('drop-target');
+      try{const data=JSON.parse(e.dataTransfer.getData('text/plain'));
+        if(data.kind!=='entry'||data.index===i)return;
+        pushDragHistory();
+        const [moved]=entries.splice(data.index,1);
+        entries.splice(i,0,moved);renderEntries();save();
+      }catch(err){}};
+    [['削除',()=>{entries.splice(i,1);renderEntries();save();}]].forEach(([t,f])=>{
       const b=document.createElement('button');b.textContent=t;b.onclick=f;
       if(t==='削除')b.className='danger';
       d.appendChild(b);});
@@ -3054,20 +3565,20 @@ function isExpanded(c){return entries.some(
 function toggleExpand(c){
   const i=entries.findIndex(e=>e.object_id===c.object_id&&e.expand);
   if(i>=0){entries.splice(i,1);
-    msg('「'+c.title+'」の自動展開を外しました（保存ボタンで確定）');}
+    msg('「'+c.title+'」の自動展開を外しました（即時反映）');}
   else{entries.push({name:c.title,object_id:c.object_id,
     art_url:c.art_url,child_count:c.child_count,expand:true});
-    msg('「'+c.title+'」の配下を自動展開します（保存ボタンで確定）');}
-  renderEntries();
+    msg('「'+c.title+'」の配下を自動展開します（即時反映）');}
+  renderEntries();save();
 }
 function toggleEntry(c){
   const i=entries.findIndex(e=>e.object_id===c.object_id&&!e.expand);
   if(i>=0){entries.splice(i,1);
-    msg('「'+c.title+'」を外しました（保存ボタンで確定）');}
+    msg('「'+c.title+'」を外しました（即時反映）');}
   else{entries.push({name:c.title,object_id:c.object_id,
     art_url:c.art_url,child_count:c.child_count});
-    msg('「'+c.title+'」を追加しました（保存ボタンで確定）');}
-  renderEntries();
+    msg('「'+c.title+'」を追加しました（即時反映）');}
+  renderEntries();save();
 }
 async function addAll(){
   const cur=stack[stack.length-1];
@@ -3087,15 +3598,15 @@ async function addAll(){
     if(start>=total||!data.containers.length)break;
   }
   renderEntries();
-  msg(added+'件を追加しました（保存ボタンで確定）');
+  await save();msg(added+'件を追加しました（即時反映）');
 }
 function move(i,d){const j=i+d;if(j<0||j>=entries.length)return;
-  [entries[i],entries[j]]=[entries[j],entries[i]];renderEntries();}
+  [entries[i],entries[j]]=[entries[j],entries[i]];renderEntries();save();}
 async function save(){
   const r=await fetch('/settings/api/config',{method:'POST',
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({name:$('name').value,entries,
-      show_kodi_entry:$('showKodi').checked,ipv6_enabled:$('ipv6Enabled').checked,pinned_entries:pinned,pinned_pages:+$('pinnedPages').value,auto_max:+$('autoMax').value,auto_pages:+$('autoPages').value})});
+      ipv6_enabled:$('ipv6Enabled').checked,pinned_entries:pinned,pinned_pages:+$('pinnedPages').value,auto_max:+$('autoMax').value,auto_pages:+$('autoPages').value})});
   msg(r.ok?'保存しました':'保存に失敗しました');
   return r.ok;
 }
@@ -3206,6 +3717,402 @@ async function executeKodiAddon(addonid,name){
  const data=await r.json().catch(()=>({}));
  msg(r.ok&&data.ok?'アドオンを実行しました: '+name:'実行に失敗しました: '+(data.error||r.status));
 }
+
+let vfFolders=[],vfAssignments=[],vfPlaylists=[],vfSelection=[],vfMulti=true,vfDestMode=null,rootOrder=[],unclassifiedSort='asc',musicLibraryMode='head',videoLibraryMode='head',musicLibraryUiPos='head',videoLibraryUiPos='head';
+const vfCollapsed=new Set();
+async function loadVirtualFolders(){
+ const box=$('vfolderTree');box.textContent='読み込み中…';
+ try{
+  const data=await fetchJson('/settings/api/vfolders');
+  vfFolders=data.folders||[];vfAssignments=data.assignments||[];vfPlaylists=data.playlists||[];
+  rootOrder=data.root_order||[];unclassifiedSort=data.unclassified_sort||'asc';
+  if(data.entries)entries=data.entries;
+  musicLibraryMode=data.music_library_mode||'head';
+  videoLibraryMode=data.video_library_mode||'head';
+  musicLibraryUiPos=data.music_library_ui_pos||'head';
+  videoLibraryUiPos=data.video_library_ui_pos||'head';
+  $('unclassifiedMode').value=data.unclassified_mode||'show';
+  $('dummyFolder').value=data.dummy_folder||'smart';
+  const sub=$('playlistSubfolder');if(sub)sub.value=data.dummy_folder||'smart';
+  renderVirtualTree();
+ }catch(e){box.textContent='読み込み失敗: '+e;}
+}
+async function saveVirtualFolders(){
+ const r=await fetch('/settings/api/vfolders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folders:vfFolders,assignments:vfAssignments,root_order:rootOrder,unclassified_mode:$('unclassifiedMode').value,unclassified_sort:unclassifiedSort,dummy_folder:$('dummyFolder').value,music_library_mode:musicLibraryMode,video_library_mode:videoLibraryMode})});
+ const data=await r.json().catch(()=>({}));
+ if(r.ok&&data.ok){vfFolders=data.folders;vfAssignments=data.assignments;rootOrder=data.root_order||rootOrder;msg('保存しました');}
+ else msg('仮想フォルダの保存に失敗しました: '+(data.error||r.status));
+ renderVirtualTree();
+}
+function vfPlaylistName(path){const p=vfPlaylists.find(x=>x.path===path);return p?p.name:path;}
+function vfMoveMany(list,toFolder,copy){
+ pushDragHistory();
+ list.forEach(sel=>{
+  if(!copy&&sel.from)vfAssignments=vfAssignments.filter(a=>!(a.path===sel.path&&a.folder_id===sel.from));
+  if(toFolder&&!vfAssignments.some(a=>a.path===sel.path&&a.folder_id===toFolder))vfAssignments.push({path:sel.path,folder_id:toFolder});
+ });
+ vfSelection=[];saveVirtualFolders();
+}
+function vfMove(path,fromFolder,toFolder,copy){vfMoveMany([{path,from:fromFolder}],toFolder,copy);}
+function vfSelectDestination(mode){
+ if(!vfSelection.length){msg('先にプレイリストを選んでください');return;}
+ vfDestMode=(vfDestMode===mode)?null:mode;
+ $('vfolderMoveDestBtn').className='big-btn move-btn'+(vfDestMode==='move'?' added':'');
+ $('vfolderCopyDestBtn').className='big-btn copy-btn'+(vfDestMode==='copy'?' added':'');
+ msg(vfDestMode?(mode==='move'?'移動先のフォルダを選んでください':'コピー先のフォルダを選んでください'):'選択を解除しました');
+}
+function vfPlaylistRow(path,fromFolder){
+ const d=document.createElement('div');d.className='vf-playlist';
+ const isSel=vfSelection.some(x=>x.path===path&&x.from===fromFolder);
+ if(isSel)d.classList.add('selected');
+ if(vfMulti){const cb=document.createElement('input');cb.type='checkbox';cb.checked=isSel;cb.style.marginRight='.5em';d.appendChild(cb);}
+ d.appendChild(document.createTextNode(vfPlaylistName(path)));
+ if(fromFolder){
+  const handle=document.createElement('button');
+  handle.textContent='ドラッグ＆ドロップで移動';handle.draggable=true;
+  handle.style.marginLeft='.5em';
+  handle.onclick=e=>e.stopPropagation();
+  handle.ondragstart=e=>{
+   const list=(vfMulti&&isSel)?vfSelection:[{path,from:fromFolder}];
+   e.dataTransfer.setData('text/plain',JSON.stringify({kind:'playlist',list}));
+   setDragBubble(e);
+  };
+  d.appendChild(handle);
+ }
+ d.ondragover=e=>{e.preventDefault();e.stopPropagation();d.classList.add('drop-target');};
+ d.ondragleave=()=>d.classList.remove('drop-target');
+ d.ondrop=e=>{e.preventDefault();e.stopPropagation();d.classList.remove('drop-target');
+  try{const data=JSON.parse(e.dataTransfer.getData('text/plain'));
+   if(data.kind==='playlist')vfDropBeforePlaylist(data.list,path,fromFolder);
+  }catch(err){}};
+ d.onclick=()=>{
+  if(vfMulti){
+   vfSelection=isSel?vfSelection.filter(x=>!(x.path===path&&x.from===fromFolder)):[...vfSelection,{path,from:fromFolder}];
+  }else{
+   vfSelection=isSel?[]:[{path,from:fromFolder}];
+  }
+  renderVirtualTree();
+ };
+ return d;
+}
+function vfFolderNode(folder){
+ const wrap=document.createElement('div');wrap.className='vf-folder';
+ const head=document.createElement('div');head.className='vf-head';
+ const toggle=document.createElement('button');toggle.textContent=vfCollapsed.has(folder.id)?'▸':'▾';
+ toggle.onclick=()=>{vfCollapsed.has(folder.id)?vfCollapsed.delete(folder.id):vfCollapsed.add(folder.id);renderVirtualTree();};
+ head.appendChild(toggle);
+ const frame=document.createElement('div');frame.className='image-drop small';
+ if(folder.icon_file){const img=document.createElement('img');img.src='/settings/api/vfolders/icon?id='+encodeURIComponent(folder.id)+'&t='+Date.now();frame.appendChild(img);}
+ else{const ph=document.createElement('span');ph.className='placeholder';ph.textContent='ドラッグ＆ドロップ・クリックして選択も可能';frame.appendChild(ph);}
+ setupDropFrame(frame,f=>vfUploadIcon(folder,f));
+ head.appendChild(frame);
+ const name=document.createElement('span');name.className='vf-name';name.textContent=folder.name;head.appendChild(name);
+ const mk=(label,fn)=>{const b=document.createElement('button');b.textContent=label;b.onclick=fn;head.appendChild(b);return b;};
+ const fhandle=document.createElement('button');
+ fhandle.textContent='ドラッグ＆ドロップで移動';fhandle.draggable=true;
+ fhandle.ondragstart=e=>{e.stopPropagation();e.dataTransfer.setData('text/plain',JSON.stringify({kind:'folder',id:folder.id}));setDragBubble(e);};
+ head.appendChild(fhandle);
+ mk('昇順',()=>vfSortFolder(folder.id,1));
+ mk('降順',()=>vfSortFolder(folder.id,-1));
+ mk('＋子フォルダ',()=>addVirtualFolder(folder.id));
+ if(folder.icon_file)mk('アイコン削除',async()=>{await fetch('/settings/api/vfolders/icon/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder_id:folder.id})});loadVirtualFolders();});
+ mk('名前変更',()=>{const n=prompt('フォルダ名',folder.name);if(n){folder.name=n;saveVirtualFolders();}});
+ const del=mk('削除',()=>{if(confirm('フォルダ「'+folder.name+'」を削除しますか？中のプレイリストは未分類に戻ります')){const ids=vfDescendants(folder.id);vfFolders=vfFolders.filter(f=>!ids.includes(f.id));vfAssignments=vfAssignments.filter(a=>!ids.includes(a.folder_id));saveVirtualFolders();}});
+ del.className='danger';
+ head.onclick=e=>{
+  if(!vfDestMode||!vfSelection.length)return;
+  if(e.target.closest('button')||e.target.closest('.image-drop'))return;
+  const copy=vfDestMode==='copy';vfDestMode=null;
+  $('vfolderMoveDestBtn').className='big-btn move-btn';$('vfolderCopyDestBtn').className='big-btn copy-btn';
+  vfMoveMany(vfSelection,folder.id,copy);
+ };
+ wrap.appendChild(head);
+ head.ondragover=e=>{e.preventDefault();head.classList.add('drop-target');};
+ head.ondragleave=()=>head.classList.remove('drop-target');
+ head.ondrop=e=>{e.preventDefault();e.stopPropagation();head.classList.remove('drop-target');
+  try{const d=JSON.parse(e.dataTransfer.getData('text/plain'));
+   if(d.kind==='folder')vfDropFolder(d.id,folder.id);
+   else vfMoveMany(d.list||[{path:d.path,from:d.from}],folder.id,false);
+  }catch(err){}};
+ if(!vfCollapsed.has(folder.id)){
+  const children=document.createElement('div');children.className='vf-children';
+  vfFolders.filter(f=>f.parent_id===folder.id).forEach(f=>children.appendChild(vfFolderNode(f)));
+  vfAssignments.filter(a=>a.folder_id===folder.id).forEach(a=>children.appendChild(vfPlaylistRow(a.path,folder.id)));
+  wrap.appendChild(children);
+ }
+ return wrap;
+}
+function vfDropBeforePlaylist(list,targetPath,targetFolder){
+ pushDragHistory();
+ if(!targetFolder){list.forEach(sel=>{if(sel.from)vfAssignments=vfAssignments.filter(a=>!(a.path===sel.path&&a.folder_id===sel.from));});vfSelection=[];saveVirtualFolders();return;}
+ const copy=false;
+ list.forEach(sel=>{
+  if(!copy&&sel.from)vfAssignments=vfAssignments.filter(a=>!(a.path===sel.path&&a.folder_id===sel.from));
+  vfAssignments=vfAssignments.filter(a=>!(a.path===sel.path&&a.folder_id===targetFolder));
+ });
+ const idx=vfAssignments.findIndex(a=>a.path===targetPath&&a.folder_id===targetFolder);
+ const insert=list.map(sel=>({path:sel.path,folder_id:targetFolder}));
+ if(idx<0)vfAssignments.push(...insert);
+ else vfAssignments.splice(idx,0,...insert);
+ vfSelection=[];saveVirtualFolders();
+}
+function vfDropFolderRoot(id){
+ pushDragHistory();
+ const folder=vfFolders.find(f=>f.id===id);if(!folder)return;
+ folder.parent_id='';
+ vfFolders=vfFolders.filter(f=>f.id!==id);vfFolders.push(folder);
+ saveVirtualFolders();
+}
+function setupVirtualRootDrop(){
+ const zone=$('vfolderRootDrop');if(!zone||zone.dataset.ready)return;zone.dataset.ready='1';
+ zone.ondragover=e=>{e.preventDefault();zone.classList.add('drop-target');};
+ zone.ondragleave=()=>zone.classList.remove('drop-target');
+ zone.ondrop=e=>{e.preventDefault();zone.classList.remove('drop-target');
+  try{const d=JSON.parse(e.dataTransfer.getData('text/plain'));
+   if(d.kind==='folder')vfDropFolderRoot(d.id);
+  }catch(err){}};
+}
+function vfDropFolder(id,targetId){
+ if(id===targetId)return;
+ pushDragHistory();
+ if(vfDescendants(id).includes(targetId)){msg('自分の子フォルダへは移動できません');return;}
+ const folder=vfFolders.find(f=>f.id===id);if(!folder)return;
+ folder.parent_id=targetId;
+ vfFolders=vfFolders.filter(f=>f.id!==id);vfFolders.push(folder);
+ saveVirtualFolders();
+}
+function vfReorderPlaylist(path,folderId,dir){
+ const inFolder=vfAssignments.filter(a=>a.folder_id===folderId);
+ const i=inFolder.findIndex(a=>a.path===path);
+ const j=i+dir;
+ if(i<0||j<0||j>=inFolder.length)return;
+ const a=vfAssignments.indexOf(inFolder[i]);
+ const b=vfAssignments.indexOf(inFolder[j]);
+ [vfAssignments[a],vfAssignments[b]]=[vfAssignments[b],vfAssignments[a]];
+ saveVirtualFolders();
+}
+function vfSortFolder(folderId,dir){
+ const inFolder=vfAssignments.filter(a=>a.folder_id===folderId);
+ const sorted=[...inFolder].sort((x,y)=>dir*vfPlaylistName(x.path).localeCompare(vfPlaylistName(y.path),'ja'));
+ let k=0;
+ vfAssignments=vfAssignments.map(a=>a.folder_id===folderId?sorted[k++]:a);
+ saveVirtualFolders();
+}
+function vfDescendants(id){const ids=[id];let grew=true;while(grew){grew=false;vfFolders.forEach(f=>{if(ids.includes(f.parent_id)&&!ids.includes(f.id)){ids.push(f.id);grew=true;}});}return ids;}
+function vfReorderFolder(id,dir){
+ const i=vfFolders.findIndex(f=>f.id===id);const parent=vfFolders[i].parent_id;
+ const siblings=vfFolders.filter(f=>f.parent_id===parent);
+ const j=siblings.findIndex(f=>f.id===id)+dir;
+ if(j<0||j>=siblings.length)return;
+ const other=siblings[j];const k=vfFolders.findIndex(f=>f.id===other.id);
+ [vfFolders[i],vfFolders[k]]=[vfFolders[k],vfFolders[i]];
+ saveVirtualFolders();
+}
+async function vfUploadIcon(folder,f){
+ const r=new FileReader();
+ r.onload=async()=>{
+  const b64=String(r.result).split(',')[1]||'';
+  const res=await fetch('/settings/api/vfolders/icon',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder_id:folder.id,data_base64:b64})});
+  if(res.ok){msg('アイコンを設定しました');loadVirtualFolders();}
+  else msg('アイコンの設定に失敗しました（PNG/JPEGのみ）');
+ };
+ r.readAsDataURL(f);
+}
+function vfPickIcon(folder){
+ const input=document.createElement('input');input.type='file';input.accept='image/png,image/jpeg';
+ input.onchange=()=>{
+  const f=input.files&&input.files[0];if(!f)return;
+  const r=new FileReader();
+  r.onload=async()=>{
+   const b64=String(r.result).split(',')[1]||'';
+   const res=await fetch('/settings/api/vfolders/icon',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder_id:folder.id,data_base64:b64})});
+   if(res.ok){msg('アイコンを設定しました');loadVirtualFolders();}
+   else msg('アイコンの設定に失敗しました（PNG/JPEGのみ）');
+  };
+  r.readAsDataURL(f);
+ };
+ input.click();
+}
+function addVirtualFolder(parentId){
+ const name=prompt('フォルダ名');if(!name)return;
+ const id='vf'+Date.now().toString(36);
+ vfFolders.push({id,name,parent_id:parentId||''});
+ if(!parentId){ensureRootOrder();
+  rootOrder=rootOrder.filter(k=>k!=='vf:'+id);
+  const at=rootOrder.indexOf('unclassified');
+  if(at>=0)rootOrder.splice(at,0,'vf:'+id);else rootOrder.push('vf:'+id);}
+ saveVirtualFolders();
+}
+function entryKey(e){return 'entry:'+e.object_id+'|'+(e.expand?1:0);}
+function ensureRootOrder(){
+ const keys=[];
+ vfFolders.filter(f=>!f.parent_id).forEach(f=>keys.push('vf:'+f.id));
+ keys.push('unclassified');
+ entries.forEach(e=>keys.push(entryKey(e)));
+
+ rootOrder=rootOrder.filter(k=>keys.includes(k));
+ keys.forEach(k=>{
+  if(rootOrder.includes(k))return;
+  if(k.startsWith('vf:')&&rootOrder.includes('unclassified'))
+   rootOrder.splice(rootOrder.indexOf('unclassified'),0,k);
+  else rootOrder.push(k);
+ });
+ return rootOrder;
+}
+function vfSaveRootSettings(){saveVirtualFolders().then(()=>loadVirtualFolders());}
+function vfSetLibraryMode(kind,mode){
+ if(kind==='music'){musicLibraryMode=mode;
+  if(mode!=='hide')musicLibraryUiPos=mode;}
+ else{videoLibraryMode=mode;
+  if(mode!=='hide')videoLibraryUiPos=mode;}
+ saveVirtualFolders();
+}
+function libraryRow(kind){
+ const mode=kind==='music'?musicLibraryMode:videoLibraryMode;
+ const d=document.createElement('div');d.className='vf-folder';
+ const head=document.createElement('div');head.className='vf-head';
+ const name=document.createElement('span');name.className='vf-name';
+ name.textContent=(kind==='music'?'Music Library':'Video Library')+'（デフォルトフォルダ）';
+ head.appendChild(name);
+ [['先頭表示','head'],['末尾表示','tail'],['非表示','hide']].forEach(([label,value])=>{
+  const b=document.createElement('button');b.textContent=label;
+  if(mode===value)b.className='added';
+  b.onclick=()=>vfSetLibraryMode(kind,value);
+  head.appendChild(b);
+ });
+ d.appendChild(head);
+ return d;
+}
+function entryKey(e){return 'entry:'+e.object_id+'|'+(e.expand?1:0);}
+function ensureRootOrder(){
+ const keys=[];
+ vfFolders.filter(f=>!f.parent_id).forEach(f=>keys.push('vf:'+f.id));
+ keys.push('unclassified');
+ entries.forEach(e=>keys.push(entryKey(e)));
+
+ rootOrder=rootOrder.filter(k=>keys.includes(k));
+ keys.forEach(k=>{
+  if(rootOrder.includes(k))return;
+  if((k==='music'||k==='video')&&rootOrder.includes('unclassified'))
+   rootOrder.splice(rootOrder.indexOf('unclassified'),0,k);
+  else rootOrder.push(k);
+ });
+ return rootOrder;
+}
+function vfSaveRootSettings(){saveVirtualFolders().then(()=>loadVirtualFolders());}
+function vfUpdateLibraryButtons(){
+ const m=$('musicLibraryBtn'),v=$('videoLibraryBtn');
+ if(m)m.className=showMusicLibrary?'added':'';
+ if(v)v.className=showVideoLibrary?'added':'';
+}
+function vfToggleLibrary(kind){
+ if(kind==='music')showMusicLibrary=!showMusicLibrary;
+ else showVideoLibrary=!showVideoLibrary;
+ vfUpdateLibraryButtons();saveVirtualFolders();
+}
+function rootNodeDrop(el,key){
+ el.ondragover=e=>{e.preventDefault();el.classList.add('drop-target');};
+ el.ondragleave=()=>el.classList.remove('drop-target');
+ el.ondrop=e=>{e.preventDefault();e.stopPropagation();el.classList.remove('drop-target');
+  try{const d=JSON.parse(e.dataTransfer.getData('text/plain'));
+   const from=d.kind==='folder'?'vf:'+d.id:(d.kind==='rootnode'?d.key:null);
+   if(!from||from===key)return;
+   pushDragHistory();ensureRootOrder();
+   rootOrder=rootOrder.filter(k=>k!==from);
+   rootOrder.splice(rootOrder.indexOf(key),0,from);
+   if(d.kind==='folder'){const f=vfFolders.find(x=>x.id===d.id);if(f)f.parent_id='';}
+   saveVirtualFolders();
+  }catch(err){}};
+}
+function rootEntryRow(entry){
+ const i=entries.indexOf(entry);
+ const d=document.createElement('div');d.className='vf-folder';
+ const head=document.createElement('div');head.className='vf-head';
+ const inp=document.createElement('input');inp.value=entry.name;
+ inp.oninput=()=>entry.name=inp.value;inp.onchange=()=>save();
+ head.appendChild(inp);
+ if(entry.expand)head.appendChild(document.createTextNode('（配下を自動展開）'));
+ const handle=document.createElement('button');handle.textContent='ドラッグ＆ドロップで移動';handle.draggable=true;
+ handle.ondragstart=e=>{e.dataTransfer.setData('text/plain',JSON.stringify({kind:'rootnode',key:entryKey(entry)}));setDragBubble(e);};
+ head.appendChild(handle);
+ const del=document.createElement('button');del.textContent='削除';del.className='danger';
+ del.onclick=()=>{entries.splice(i,1);renderEntries();save();renderVirtualTree();};
+ head.appendChild(del);
+ d.appendChild(head);rootNodeDrop(head,entryKey(entry));
+ return d;
+}
+function renderVirtualTree(){
+ setupVirtualRootDrop();updateUndoButtons();
+ const box=$('vfolderTree');if(!box)return;box.innerHTML='';
+ const sc=$('vfolderSelCount');if(sc)sc.textContent=vfSelection.length?vfSelection.length+'件選択中':'';
+ ensureRootOrder();
+ ['music','video'].forEach(kind=>{
+  const pos=kind==='music'?musicLibraryUiPos:videoLibraryUiPos;
+  if(pos==='head')box.appendChild(libraryRow(kind));
+ });
+ const addRow=document.createElement('div');addRow.className='vf-folder';
+ const addHead=document.createElement('div');addHead.className='vf-head';
+ const addBtn=document.createElement('button');
+ addBtn.textContent='＋ フォルダを追加';
+ addBtn.onclick=()=>addVirtualFolder('');
+ addHead.appendChild(addBtn);addRow.appendChild(addHead);
+ box.appendChild(addRow);
+ const assigned=new Set(vfAssignments.map(a=>a.path));
+ const un=vfPlaylists.filter(p=>!assigned.has(p.path))
+  .sort((a,b)=>(unclassifiedSort==='desc'?-1:1)*a.name.localeCompare(b.name,'ja'));
+ let unclassifiedNode=null;
+ rootOrder.forEach(key=>{
+  if(key.startsWith('vf:')){
+   const f=vfFolders.find(x=>x.id===key.slice(3));
+   if(f)box.appendChild(vfFolderNode(f));
+  }else if(key.startsWith('entry:')){
+   const e=entries.find(x=>entryKey(x)===key);
+   if(e)box.appendChild(rootEntryRow(e));
+  }else if(key==='unclassified'){
+   unclassifiedNode=document.createElement('div');
+   box.appendChild(unclassifiedNode);
+  }
+ });
+ const wrap=unclassifiedNode||document.createElement('div');wrap.className='vf-folder';
+ const head=document.createElement('div');head.className='vf-head';
+ const name=document.createElement('span');name.className='vf-name';name.textContent='未分類（'+un.length+'件）';head.appendChild(name);
+ const handle=document.createElement('button');handle.textContent='ドラッグ＆ドロップで移動';handle.draggable=true;
+ handle.ondragstart=e=>{e.dataTransfer.setData('text/plain',JSON.stringify({kind:'rootnode',key:'unclassified'}));setDragBubble(e);};
+ head.appendChild(handle);
+ [['昇順','asc'],['降順','desc']].forEach(([label,dir])=>{
+  const b=document.createElement('button');b.textContent=label;
+  if(unclassifiedSort===dir)b.className='added';
+  b.onclick=()=>{unclassifiedSort=dir;saveVirtualFolders();};
+  head.appendChild(b);
+ });
+ head.onclick=()=>{
+  if(!vfDestMode||!vfSelection.length)return;
+  vfDestMode=null;
+  $('vfolderMoveDestBtn').className='big-btn move-btn';$('vfolderCopyDestBtn').className='big-btn copy-btn';
+  vfMoveMany(vfSelection,'',false);
+ };
+ wrap.appendChild(head);
+ head.ondragover=e=>{e.preventDefault();head.classList.add('drop-target');};
+ head.ondragleave=()=>head.classList.remove('drop-target');
+ head.ondrop=e=>{e.preventDefault();head.classList.remove('drop-target');
+  try{const d=JSON.parse(e.dataTransfer.getData('text/plain'));
+   if(d.kind==='playlist')vfMoveMany(d.list,'',false);
+   else if(d.kind==='rootnode'||d.kind==='folder'){
+    const from=d.kind==='folder'?'vf:'+d.id:d.key;
+    if(from!=='unclassified'){pushDragHistory();ensureRootOrder();
+     rootOrder=rootOrder.filter(k=>k!==from);
+     rootOrder.splice(rootOrder.indexOf('unclassified'),0,from);
+     if(d.kind==='folder'){const f=vfFolders.find(x=>x.id===d.id);if(f)f.parent_id='';}
+     saveVirtualFolders();}
+   }
+  }catch(err){}};
+ un.forEach(p=>wrap.appendChild(vfPlaylistRow(p.path,'')));
+ ['music','video'].forEach(kind=>{
+  const pos=kind==='music'?musicLibraryUiPos:videoLibraryUiPos;
+  if(pos!=='head')box.appendChild(libraryRow(kind));
+ });
+ if(!unclassifiedNode)box.appendChild(wrap);
+}
 async function shutdownSystem(){
  const warning='注意：シャットダウンするとRaspberry Piが電源OFFになり、リモートでは操作不能になります。再び使うには、電源の入れ直しなど現地での操作が必要です。Kodiとプロキシも停止し、再生と閲覧はできなくなります。';
  if(!confirm(warning))return;
@@ -3228,6 +4135,21 @@ async function clearKodiImageCache(){
 async function clearProxyCache(){
   const r=await fetch('/cache/clear');
   msg(r.ok?'プロキシ閲覧キャッシュを削除しました':'削除に失敗しました');
+}
+function setupDropFrame(el,onFile){
+ if(!el||el.dataset.ready)return;el.dataset.ready='1';
+ el.addEventListener('click',()=>{
+  const input=document.createElement('input');input.type='file';input.accept='image/png,image/jpeg';
+  input.onchange=()=>{if(input.files&&input.files[0])onFile(input.files[0]);};
+  input.click();
+ });
+ ['dragenter','dragover'].forEach(ev=>el.addEventListener(ev,e=>{e.preventDefault();el.classList.add('dragover');}));
+ ['dragleave','drop'].forEach(ev=>el.addEventListener(ev,e=>{e.preventDefault();el.classList.remove('dragover');}));
+ el.addEventListener('drop',e=>{const f=e.dataTransfer.files&&e.dataTransfer.files[0];if(f)onFile(f);});
+}
+async function uploadIconFile(f){
+  const r=await fetch('/settings/api/icon',{method:'POST',body:f});
+  msg(r.ok?'アイコンを保存しました':'アイコン保存に失敗しました');load();
 }
 async function uploadIcon(){
   const f=$('iconFile').files[0];if(!f){msg('ファイルを選んでください');return;}
@@ -3307,7 +4229,18 @@ function renderPicker2(){
 
 let currentGenres=["J-Pop","Rock","Jazz","Classical","Electronic","Anime"];
 function esc(s){return s?s.replace(/[<>&'"]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&apos;'}[c])):"";}
-function previewPlaylistImage(input){const f=input.files&&input.files[0];if(!f)return;const r=new FileReader();r.onload=e=>{$('imagePreview').src=e.target.result;};r.readAsDataURL(f);}
+function previewPlaylistImage(input){const f=input.files&&input.files[0];if(!f)return;const r=new FileReader();r.onload=e=>{const img=$('imagePreview');img.src=e.target.result;img.style.display='block';$('imageDropText').style.display='none';};r.readAsDataURL(f);}
+function setupImageDrop(){
+ const zone=$('imageDrop');if(!zone||zone.dataset.ready)return;zone.dataset.ready='1';
+ zone.addEventListener('click',()=>$('imageInput').click());
+ ['dragenter','dragover'].forEach(ev=>zone.addEventListener(ev,e=>{e.preventDefault();zone.classList.add('dragover');}));
+ ['dragleave','drop'].forEach(ev=>zone.addEventListener(ev,e=>{e.preventDefault();zone.classList.remove('dragover');}));
+ zone.addEventListener('drop',e=>{
+  const files=e.dataTransfer.files;if(!files||!files.length)return;
+  try{$('imageInput').files=files;}catch(err){}
+  previewPlaylistImage({files});
+ });
+}
 function toggleGenre(tag,value){const row=tag.closest('.rule-row');const input=row.querySelector('.ruleValue');let selected=input.value.split(',').map(v=>v.trim()).filter(v=>v);if(selected.includes(value)){selected=selected.filter(v=>v!==value);tag.classList.remove('added');}else{selected.push(value);tag.classList.add('added');}input.value=selected.join(', ');}
 function addRule(){
  const row=document.createElement('div');row.className='rule-row';
@@ -3533,7 +4466,7 @@ async function restorePlaylists(){
  loadPlaylistFiles();
 }
 load();
-try{addRule();setupPlaylistDrop();}catch(e){msg('KODIツール初期化エラー: '+e);}
+try{addRule();setupPlaylistDrop();setupImageDrop();setupDropFrame($('iconDrop'),uploadIconFile);}catch(e){msg('KODIツール初期化エラー: '+e);}
 </script></body></html>"""
 
 
@@ -3668,6 +4601,70 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif path == '/settings/api/maintenance/kodi-status':
             self.send_json(self.proxy.kodi_service_status())
+        elif path == '/settings/api/vfolders':
+            self.send_json({
+                'folders': self.proxy.virtual_folders(),
+                'assignments': self.proxy.virtual_assignments(),
+                'playlists': self.proxy.playlist_catalog(),
+                'root_order': self.proxy.config.get(
+                    'root_order') or [],
+                'unclassified_mode': self.proxy.config.get(
+                    'unclassified_mode') or 'show',
+                'unclassified_sort': self.proxy.config.get(
+                    'unclassified_sort') or 'asc',
+                'dummy_folder': self.proxy.config.get(
+                    'dummy_folder') or 'smart',
+                'entries': self.proxy.root_entries(),
+                'show_music_library': bool(
+                    self.proxy.config.get(
+                        'show_music_library', True)),
+                'show_video_library': bool(
+                    self.proxy.config.get(
+                        'show_video_library', True)),
+                'music_library_mode': self.proxy.config.get(
+                    'music_library_mode') or 'head',
+                'video_library_mode': self.proxy.config.get(
+                    'video_library_mode') or 'head',
+                'music_library_ui_pos': self.proxy.config.get(
+                    'music_library_ui_pos') or 'head',
+                'video_library_ui_pos': self.proxy.config.get(
+                    'video_library_ui_pos') or 'head'})
+        elif path == '/settings/api/vfolders/icon':
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            folder_id = (query.get('id') or [''])[0]
+            served = False
+            for folder in self.proxy.virtual_folders():
+                if folder['id'] != folder_id:
+                    continue
+                icon_path = self.proxy.virtual_folder_icon_path(
+                    folder)
+                if icon_path:
+                    with open(icon_path, 'rb') as fh:
+                        data = fh.read()
+                    dims = image_dimensions(data)
+                    self.send_body(
+                        data, dims[0] if dims else 'image/png',
+                        extra={'Cache-Control':
+                               'private, max-age=3600'})
+                    served = True
+            if not served:
+                self.send_body(b'', 'text/plain', status=404)
+        elif path == '/settings/api/playlists/tbn':
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            relative = (query.get('path') or [''])[0]
+            try:
+                viewed = self.proxy.view_playlist_file(relative)
+                if not viewed.get('tbn_base64'):
+                    raise ValueError('no tbn')
+                self.send_body(
+                    base64.b64decode(viewed['tbn_base64']),
+                    viewed['tbn_mime'],
+                    extra={'Cache-Control':
+                           'private, max-age=3600'})
+            except Exception:
+                self.send_body(b'', 'text/plain', status=404)
         elif path == '/settings/api/addons/icon':
             query = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query)
@@ -3775,6 +4772,25 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/settings/api/maintenance/restart':
                     self.send_json({'ok': True})
                     self.proxy.schedule_restart()
+                    return
+                elif path == '/settings/api/vfolders':
+                    result = self.proxy.save_virtual_folders(
+                        json.loads(body or b'{}'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/vfolders/icon':
+                    data = json.loads(body or b'{}')
+                    result = self.proxy.set_virtual_folder_icon(
+                        str(data.get('folder_id') or ''),
+                        base64.b64decode(
+                            data.get('data_base64') or ''))
+                    self.send_json(result)
+                    return
+                elif path == '/settings/api/vfolders/icon/delete':
+                    data = json.loads(body or b'{}')
+                    result = self.proxy.delete_virtual_folder_icon(
+                        str(data.get('folder_id') or ''))
+                    self.send_json(result)
                     return
                 elif path == '/settings/api/system/shutdown':
                     result = self.proxy.shutdown_system()
