@@ -68,8 +68,19 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.17.4'
+VERSION = '0.17.8'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.17.8: virtual-folder and server icon URLs carry
+# a version stamp (mtime-size), so changing an icon
+# changes its URL and clients do not keep showing
+# the cached old image.
+# v0.17.7: reboot button is yellow.
+# v0.17.6: system reboot button above the shutdown
+# button in the shutdown tab.
+# v0.17.5: jpHalf and the romanisation now convert
+# full-width spaces to half-width, so direct input
+# containing a full-width space also generates the
+# half-width and romanised variations.
 # v0.17.4: artist variations again include the
 # full-width-space form (kanji and kana/katakana);
 # jpFull had lost its full-width space in the
@@ -1223,6 +1234,30 @@ class Proxy:
             + ' / '.join(errors))
         raise ValueError('icon unavailable')
 
+    def reboot_system(self):
+        log('settings: system reboot requested')
+        errors = []
+        for command in (['systemctl', 'reboot'],
+                        ['sudo', '-n', 'systemctl', 'reboot'],
+                        ['sudo', '-n', 'shutdown', '-r', 'now']):
+            try:
+                proc = subprocess.run(
+                    command, capture_output=True, text=True,
+                    timeout=15)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"{' '.join(command)}: {exc}")
+                continue
+            if proc.returncode == 0:
+                log(f'settings: reboot started via '
+                    f"{' '.join(command)}")
+                return {'reboot': True}
+            errors.append(
+                f"{' '.join(command)}: "
+                f"{(proc.stderr or proc.stdout).strip()}")
+        raise ValueError(
+            '再起動を実行できませんでした（権限不足の'
+            '可能性があります）: ' + ' / '.join(errors))
+
     def shutdown_system(self):
         log('settings: system shutdown requested')
         errors = []
@@ -1482,6 +1517,14 @@ class Proxy:
 
     # ------------------------------------------------------ root menu
 
+    @staticmethod
+    def _icon_version(path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return ''
+        return f'{int(st.st_mtime)}-{st.st_size}'
+
     def _entry_art(self, entry, host):
         art = entry.get('art_url') or ''
         if art:
@@ -1489,7 +1532,9 @@ class Proxy:
         info = self.icon_info()
         if info:
             base = host or f'{self.advertise_ip}:{self.args.port}'
-            return f'http://{base}{info[0]}'
+            version = self._icon_version(self.icon_path())
+            suffix = f'?v={version}' if version else ''
+            return f'http://{base}{info[0]}{suffix}'
         return ''
 
     def _container_didl(self, containers):
@@ -1634,9 +1679,13 @@ class Proxy:
         return {'ok': True}
 
     def _virtual_folder_art(self, folder, host):
-        if host and self.virtual_folder_icon_path(folder):
+        icon_path = self.virtual_folder_icon_path(folder)
+        if host and icon_path:
+            version = self._icon_version(icon_path)
+            suffix = f'&v={version}' if version else ''
             return (f'http://{host}/settings/api/vfolders/icon'
-                    f"?id={urllib.parse.quote(folder['id'])}")
+                    f"?id={urllib.parse.quote(folder['id'])}"
+                    f'{suffix}')
         return self._entry_art({}, host)
 
     def save_virtual_folders(self, data):
@@ -3308,6 +3357,8 @@ cursor:pointer}button:hover{background:#406574}
 button.primary{background:#0e7c86;border-color:#35c4d8}
 button.primary:hover{background:#1199a5}
 button.danger{background:#b00020;border-color:#e5484d;color:#fff}
+button.reboot{background:#e8b400;border-color:#ffd54d;color:#1a1a1a}
+button.reboot:hover{background:#f5c518}
 button.danger:hover{background:#c62828}
 input[type=text]{width:70%;padding:.45em;background:#0d2733;color:#e6f2f5;
 border:1px solid #2b7f96;border-radius:.35em}
@@ -3583,6 +3634,9 @@ input[type=number]{width:100%;box-sizing:border-box}
 </div>
 
 <div class="tab" id="tab-shutdown">
+<h2>システム再起動</h2>
+<p class="note">Raspberry Piを再起動します。再起動中はKodiとプロキシも停止し、再生と閲覧はできなくなります。起動後は自動で復帰します。</p>
+<p><button class="reboot" onclick="rebootSystem()">システム再起動</button></p>
 <h2>システムシャットダウン</h2>
 <p class="alert">注意：シャットダウンするとRaspberry Piが電源OFFになり、リモートでは操作不能になります。再び使うには、電源の入れ直しなど現地での操作が必要です。Kodiとプロキシも停止し、再生と閲覧はできなくなります。</p>
 <p><button class="danger" onclick="shutdownSystem()">電源OFF</button></p>
@@ -4248,6 +4302,16 @@ function renderVirtualTree(){
  });
  if(!unclassifiedNode)box.appendChild(wrap);
 }
+async function rebootSystem(){
+ if(!confirm('Raspberry Piを再起動します。再起動中はKodiとプロキシも停止し、再生と閲覧はできなくなります。よろしいですか？'))return;
+ if(!confirm('本当に再起動しますか？'))return;
+ msg('再起動を実行しています…');
+ try{
+  const r=await fetch('/settings/api/system/reboot',{method:'POST'});
+  const data=await r.json().catch(()=>({}));
+  msg(r.ok&&data.ok?'再起動を開始しました':('再起動に失敗しました: '+(data.error||r.status)));
+ }catch(e){msg('再起動要求を送りました（応答が途切れた場合は再起動が始まっている可能性があります）');}
+}
 async function shutdownSystem(){
  const warning='注意：シャットダウンするとRaspberry Piが電源OFFになり、リモートでは操作不能になります。再び使うには、電源の入れ直しなど現地での操作が必要です。Kodiとプロキシも停止し、再生と閲覧はできなくなります。';
  if(!confirm(warning))return;
@@ -4393,7 +4457,7 @@ function toggleHelper(select){const row=select.closest('.rule-row');row.querySel
 function getFullVariations(text, allowReverse = false) {
 if (!text) return [];
 let results = new Set();
-const jpHalf = text.trim().replace(/ /g, ' ');
+const jpHalf = text.trim().replace(/\u3000/g, ' ');
 const jpFull = text.trim().replace(/ /g, '\u3000');
 [jpHalf, jpFull].forEach(t => {
 results.add(t);
@@ -4402,7 +4466,7 @@ results.add(katakana);
 });
 const romanMap = {'あ':['a'],'い':['i'],'う':['u'],'え':['e'],'お':['o'],'か':['ka'],'き':['ki'],'く':['ku'],'け':['ke'],'こ':['ko'],'さ':['sa'],'し':['shi','si'],'す':['su'],'せ':['se'],'そ':['so'],'た':['ta'],'ち':['chi','ti'],'つ':['tsu','tu'],'て':['te'],'と':['to'],'な':['na'],'に':['ni'],'ぬ':['nu'],'ね':['ne'],'の':['no'],'は':['ha'],'ひ':['hi'],'ふ':['fu','hu'],'へ':['he'],'ほ':['ho'],'ま':['ma'],'み':['mi'],'む':['mu'],'め':['me'],'も':['mo'],'や':['ya'],'ゆ':['yu'],'よ':['yo'],'ら':['ra'],'り':['ri'],'る':['ru'],'れ':['re'],'ろ':['ro'],'わ':['wa'],'を':['wo','o'],'ん':['n','nn'],'が':['ga'],'ぎ':['gi'],'ぐ':['gu'],'げ':['ge'],'ご':['go'],'ざ':['za'],'じ':['ji','zi'],'ず':['zu'],'ぜ':['ze'],'ぞ':['zo'],'だ':['da'],'ぢ':['ji','di'],'づ':['zu','du'],'て':['de'],'ど':['do'],'ば':['ba'],'び':['bi'],'ぶ':['bu'],'べ':['be'],'ぼ':['bo'],'ぱ':['pa'],'ぴ':['pi'],'ぷ':['pu'],'ぺ':['pe'],'ぽ':['po'],'きゃ':['kya'],'きゅ':['kyu'],'きょ':['kyo'],'しゃ':['sha','sya'],'しゅ':['shu','syu'],'しょ':['sho','syo'],'ちゃ':['cha','tya'],'ちゅ':['chu','tyu'],'ちょ':['cho','tyo'],'にゃ':['nya'],'にゅ':['nyu'],'にょ':['nyo'],'ひゃ':['hya'],'ひゅ':['hyu'],'ひょ':['hyo'],'みゃ':['mya'],'みゅ':['myu'],'みょ':['myo'],'りゃ':['rya'],'りゅ':['ryu'],'りょ':['ryo'],'ぎゃ':['gya'],'ぎゅ':['gyu'],'ぎょ':['gyo'],'じゃ':['ja','zya'],'じゅ':['ju','zyu'],'じょ':['jo','zyo'],'びゃ':['bya'],'びゅ':['byu'],'びょ':['byo'],'ぴゃ':['pya'],'ぴゅ':['pyu'],'ぴょ':['pyo'],'っ':['t','s','k','p']};
 function toRoman(str) {
-let s = str.replace(/ /g, ' ');
+let s = str.replace(/\u3000/g, ' ');
 let patterns = [''];
 let i = 0;
 while (i < s.length) {
@@ -4950,6 +5014,10 @@ class Handler(BaseHTTPRequestHandler):
                     result = self.proxy.delete_virtual_folder_icon(
                         str(data.get('folder_id') or ''))
                     self.send_json(result)
+                    return
+                elif path == '/settings/api/system/reboot':
+                    result = self.proxy.reboot_system()
+                    self.send_json({'ok': True, **result})
                     return
                 elif path == '/settings/api/system/shutdown':
                     result = self.proxy.shutdown_system()
