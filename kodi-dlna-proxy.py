@@ -68,8 +68,13 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.17.8'
+VERSION = '0.18.0'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.18.0: root menu speed: playlist catalog cached
+# 60 s, expand/resolve cache served stale while a
+# background thread refreshes it, root build time
+# logged. (The discarded addon-settings build also
+# used the number v0.17.9; it is not reused.)
 # v0.17.8: virtual-folder and server icon URLs carry
 # a version stamp (mtime-size), so changing an icon
 # changes its URL and clients do not keep showing
@@ -704,6 +709,9 @@ class Proxy:
         self.kodi_restart_lock = threading.Lock()
         self.kodi_restart_state = {'running': False}
         self.expand_cache = {}
+        self.expand_refreshing = set()
+        self.expand_lock = threading.Lock()
+        self.catalog_cache = (0.0, None)
         self.event_subscriptions = {}
         self.event_subscriptions_lock = threading.Lock()
         self.event_subscriptions_path = (
@@ -1322,6 +1330,7 @@ class Proxy:
         return result
 
     def delete_playlist_file(self, relative):
+        self.catalog_cache = (0.0, None)
         base = self.playlist_base()
         path = os.path.realpath(os.path.join(base, relative))
         if (not path.startswith(base + os.sep)
@@ -1343,6 +1352,7 @@ class Proxy:
         return buffer.getvalue()
 
     def restore_playlist_zip(self, data):
+        self.catalog_cache = (0.0, None)
         if len(data) > 100 * 1024 * 1024:
             raise ValueError('zip too large')
         base = self.playlist_base()
@@ -1371,6 +1381,7 @@ class Proxy:
         return {'restored': restored}
 
     def restore_playlist_files(self, data):
+        self.catalog_cache = (0.0, None)
         subfolder = str(data.get('subfolder') or 'smart').strip().strip('/')
         parts = [part for part in subfolder.split('/') if part]
         if any(part in ('.', '..') for part in parts):
@@ -1400,6 +1411,7 @@ class Proxy:
         return {'restored': restored}
 
     def save_playlist(self, data):
+        self.catalog_cache = (0.0, None)
         name = str(data.get('name') or '').strip()
         if (not name or name in ('.', '..') or '/' in name
                 or '\\' in name or '\x00' in name):
@@ -1562,6 +1574,42 @@ class Proxy:
         parts.append('</DIDL-Lite>')
         return ''.join(parts)
 
+    def _fetch_expand_children(self, object_id):
+        children = []
+        start = 0
+        while True:
+            data = self.picker_containers(object_id, start)
+            children.extend(data['containers'])
+            start += 200
+            if start >= data['total'] or not data['containers']:
+                break
+        return children
+
+    def _refresh_expand_entry(self, object_id):
+        with self.expand_lock:
+            if object_id in self.expand_refreshing:
+                return
+            self.expand_refreshing.add(object_id)
+
+        def refresh():
+            try:
+                children = self._fetch_expand_children(object_id)
+                self.expand_cache[object_id] = (
+                    time.time(), children)
+            except Exception as exc:
+                # Keep serving the stale copy; retry after
+                # another interval instead of every Browse.
+                old = self.expand_cache.get(object_id)
+                if old:
+                    self.expand_cache[object_id] = (
+                        time.time(), old[1])
+                log(f'expand refresh failed: {exc}')
+            finally:
+                with self.expand_lock:
+                    self.expand_refreshing.discard(object_id)
+
+        threading.Thread(target=refresh, daemon=True).start()
+
     def _expand_entry(self, entry, host):
         """Children of a folder entry, fetched live (60 s cache).
 
@@ -1570,17 +1618,12 @@ class Proxy:
         """
         object_id = entry['object_id']
         cached = self.expand_cache.get(object_id)
-        if cached and time.time() - cached[0] < 60:
+        if cached:
             children = cached[1]
+            if time.time() - cached[0] >= 60:
+                self._refresh_expand_entry(object_id)
         else:
-            children = []
-            start = 0
-            while True:
-                data = self.picker_containers(object_id, start)
-                children.extend(data['containers'])
-                start += 200
-                if start >= data['total'] or not data['containers']:
-                    break
+            children = self._fetch_expand_children(object_id)
             self.expand_cache[object_id] = (time.time(), children)
         containers = []
         for child in children:
@@ -1767,6 +1810,9 @@ class Proxy:
                     'dummy_folder') or 'smart'}
 
     def playlist_catalog(self):
+        cached_at, cached = self.catalog_cache
+        if cached is not None and time.time() - cached_at < 60:
+            return cached
         catalog = []
         dummy = str(self.config.get('dummy_folder')
                     or 'smart').strip('/')
@@ -1792,6 +1838,7 @@ class Proxy:
                 'path': item['path'], 'name': name,
                 'has_tbn': os.path.isfile(os.path.join(
                     self.playlist_base(), tbn_path))})
+        self.catalog_cache = (time.time(), catalog)
         return catalog
 
     def _resolved_playlist_containers(self, host, wanted=None):
@@ -1932,6 +1979,7 @@ class Proxy:
             self._container_didl(page), len(page), total, '0')
 
     def root_menu_body(self, start, count, host):
+        started = time.time()
         entries = self.root_entries()
         folders = [f for f in self.virtual_folders()
                    if not f['parent_id']]
@@ -2011,6 +2059,8 @@ class Proxy:
         total = len(containers)
         page = (containers[start:start + count]
                 if count > 0 else containers[start:])
+        log(f'root menu built containers={total} '
+            f'{(time.time() - started) * 1000:.0f}ms')
         return browse_response_body(
             self._container_didl(page), len(page), total, '0')
 
