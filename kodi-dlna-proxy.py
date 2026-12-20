@@ -37,6 +37,7 @@ import argparse
 import base64
 import copy
 import email.utils
+import glob
 import gzip
 import hashlib
 import html
@@ -46,6 +47,7 @@ import os
 import queue
 import re
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -69,8 +71,12 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.21.2'
+VERSION = '0.22.0'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.22.0: UPnP Search answered by the proxy from
+# Kodi's music DB (read-only), with request logging
+# to verify how fidata searches; can be turned off
+# in the maintenance tab.
 # v0.21.2: note filter3 album art may not refresh
 # on fidata; kept as an option, default filter1.
 # v0.21.1: note filter2/3 played on fidata
@@ -720,6 +726,7 @@ class Proxy:
                        'ipv6_enabled': False,
                        'filter_didl_mode': 'filter1',
                        'gzip_didl_mode': 'off',
+                       'search_enabled': True,
                        'kodi_restart_history': [],
                        'registered_addons': [],
                        'kodi_jsonrpc_port': 8080,
@@ -845,7 +852,8 @@ class Proxy:
         'video_library_mode', 'virtual_tree',
         'kodi_jsonrpc_username', 'kodi_jsonrpc_port',
         'registered_addons', 'ipv6_enabled',
-        'filter_didl_mode', 'gzip_didl_mode')
+        'filter_didl_mode', 'gzip_didl_mode',
+        'search_enabled')
     ITEM_DEFAULTS = {
         'pinned_pages': 20, 'auto_max': 32, 'auto_pages': 20}
 
@@ -1711,6 +1719,16 @@ class Proxy:
             self._save_config()
         log(f'settings: gzip DIDL mode={mode}')
         return {'gzip_didl_mode': mode}
+
+    def search_enabled(self):
+        return bool(self.config.get('search_enabled', True))
+
+    def save_search_enabled(self, enabled):
+        with self.config_lock:
+            self.config['search_enabled'] = bool(enabled)
+            self._save_config()
+        log(f"settings: search enabled={bool(enabled)}")
+        return {'search_enabled': bool(enabled)}
 
     def _announce(self):
         if self.ssdp is not None and self.ssdp.sock is not None:
@@ -3060,6 +3078,266 @@ class Proxy:
             f'returned={returned} total={total} {ms:.0f}ms')
         return body
 
+
+    # ------------------------------------------------------ UPnP Search
+
+    SEARCH_CAPS = ('dc:title,upnp:artist,upnp:album,'
+                   'upnp:genre,upnp:class')
+
+    def _music_db_path(self):
+        db_dir = os.path.join(self.kodi_userdata_dir(), 'Database')
+        candidates = glob.glob(os.path.join(db_dir, 'MyMusic*.db'))
+        def number(path):
+            match = re.search(r'MyMusic(\d+)\.db$',
+                              os.path.basename(path))
+            return int(match.group(1)) if match else -1
+        candidates = [c for c in candidates if number(c) >= 0]
+        return max(candidates, key=number) if candidates else None
+
+    @staticmethod
+    def _parse_search_criteria(criteria):
+        terms = []
+        for field, op, value in re.findall(
+                r'(dc:title|dc:creator|upnp:artist|upnp:album|'
+                r'upnp:genre)\s+(contains|=|startsWith|derivedfrom)'
+                r'\s+"([^"]*)"', criteria or ''):
+            terms.append((field, op, value))
+        class_match = re.search(
+            r'upnp:class\s+(?:derivedfrom|=)\s+"([^"]*)"',
+            criteria or '')
+        want = ''
+        if class_match:
+            want = ('container'
+                    if 'container' in class_match.group(1)
+                    else 'item')
+        if not terms:
+            quoted = re.findall(r'"([^"]+)"', criteria or '')
+            terms = [('any', 'contains', q) for q in quoted
+                     if 'object.' not in q]
+        return terms, want
+
+    def handle_search(self, args, host=None):
+        started = time.time()
+        criteria = str(args.get('SearchCriteria') or '')
+        container_id = str(args.get('ContainerID') or '0')
+        try:
+            start = max(0, int(args.get('StartingIndex') or 0))
+        except ValueError:
+            start = 0
+        try:
+            count = int(args.get('RequestedCount') or 0)
+        except ValueError:
+            count = 0
+        if count <= 0 or count > 500:
+            count = 500
+        sort = str(args.get('SortCriteria') or '')
+        terms, want = self._parse_search_criteria(criteria)
+        db_path = self._music_db_path()
+        rows, total, mode = [], 0, want or 'item'
+        error = ''
+        if db_path is None:
+            error = 'music DB not found'
+        else:
+            try:
+                rows, total, mode = self._search_music_db(
+                    db_path, terms, want, start, count)
+            except Exception as exc:
+                error = str(exc)
+        didl = self._search_didl(rows, mode, host)
+        log(f'Search criteria={criteria!r} container={container_id} '
+            f'start={start} count={count} sort={sort!r} '
+            f'mode={mode} db={os.path.basename(db_path or "-")} '
+            f'total={total} returned={len(rows)} '
+            f'{(time.time() - started) * 1000:.0f}ms'
+            + (f' error={error}' if error else ''))
+        return ('<?xml version="1.0" encoding="utf-8"?>'
+                '<s:Envelope '
+                'xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+                's:encodingStyle='
+                '"http://schemas.xmlsoap.org/soap/encoding/">'
+                f'<s:Body><u:SearchResponse xmlns:u="{CD_TYPE}">'
+                f'<Result>{html.escape(didl)}</Result>'
+                f'<NumberReturned>{len(rows)}</NumberReturned>'
+                f'<TotalMatches>{total}</TotalMatches>'
+                f'<UpdateID>{self.system_update_id or 0}</UpdateID>'
+                '</u:SearchResponse></s:Body></s:Envelope>'
+                ).encode('utf-8')
+
+    def _search_music_db(self, db_path, terms, want, start, count):
+        uri = 'file:' + urllib.parse.quote(db_path) + '?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            tables = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            song_cols = {row[1] for row in conn.execute(
+                'PRAGMA table_info(song)')}
+            like = lambda v: ('%' + v.replace('\\', '\\\\')
+                              .replace('%', '\\%')
+                              .replace('_', '\\_') + '%')
+            conds, params = [], []
+            for field, op, value in terms:
+                pattern = (value.replace('\\', '\\\\')
+                           .replace('%', '\\%')
+                           .replace('_', '\\_')
+                           + '%') if op == 'startsWith' else like(value)
+                if field in ('dc:title', 'any'):
+                    if want == 'container':
+                        conds.append(
+                            "al.strAlbum LIKE ? ESCAPE '\\'")
+                    else:
+                        conds.append(
+                            "(s.strTitle LIKE ? ESCAPE '\\' OR "
+                            "al.strAlbum LIKE ? ESCAPE '\\')")
+                        params.append(pattern)
+                    params.append(pattern)
+                elif field == 'upnp:album':
+                    conds.append("al.strAlbum LIKE ? ESCAPE '\\'")
+                    params.append(pattern)
+                elif field in ('upnp:artist', 'dc:creator'):
+                    if 'song_artist' in tables:
+                        conds.append(
+                            'EXISTS (SELECT 1 FROM song_artist sa '
+                            'JOIN artist ar ON ar.idArtist=sa.idArtist '
+                            'WHERE sa.idSong=s.idSong AND '
+                            "ar.strArtist LIKE ? ESCAPE '\\')")
+                        params.append(pattern)
+                elif field == 'upnp:genre':
+                    if 'genre_song' in tables:
+                        conds.append(
+                            'EXISTS (SELECT 1 FROM genre_song gs '
+                            'JOIN genre g ON g.idGenre=gs.idGenre '
+                            'WHERE gs.idSong=s.idSong AND '
+                            "g.strGenre LIKE ? ESCAPE '\\')")
+                        params.append(pattern)
+            where = ('WHERE ' + ' AND '.join(conds)) if conds else ''
+            if want == 'container':
+                base = ('FROM album al JOIN song s '
+                        'ON s.idAlbum=al.idAlbum ' + where)
+                total = conn.execute(
+                    'SELECT COUNT(DISTINCT al.idAlbum) ' + base,
+                    params).fetchone()[0]
+                rows = conn.execute(
+                    'SELECT al.idAlbum, al.strAlbum, '
+                    'COUNT(DISTINCT s.idSong) ' + base +
+                    ' GROUP BY al.idAlbum, al.strAlbum '
+                    'ORDER BY al.strAlbum LIMIT ? OFFSET ?',
+                    params + [count, start]).fetchall()
+                return ([{'id_album': r[0], 'album': r[1] or '',
+                           'child_count': r[2]} for r in rows],
+                        total, 'container')
+            artist_expr = "''"
+            if 'song_artist' in tables:
+                artist_expr = (
+                    "(SELECT GROUP_CONCAT(ar.strArtist, ', ') "
+                    'FROM song_artist sa JOIN artist ar '
+                    'ON ar.idArtist=sa.idArtist '
+                    'WHERE sa.idSong=s.idSong)')
+            extra = ''
+            if 'iTrack' in song_cols:
+                extra += ', s.iTrack'
+            else:
+                extra += ', NULL'
+            if 'iDuration' in song_cols:
+                extra += ', s.iDuration'
+            else:
+                extra += ', NULL'
+            base = ('FROM song s JOIN path p ON p.idPath=s.idPath '
+                    'LEFT JOIN album al ON al.idAlbum=s.idAlbum '
+                    + where)
+            total = conn.execute(
+                'SELECT COUNT(*) ' + base, params).fetchone()[0]
+            order = (' ORDER BY al.strAlbum, s.iTrack, s.strTitle '
+                     if 'iTrack' in song_cols else
+                     ' ORDER BY al.strAlbum, s.strTitle ')
+            rows = conn.execute(
+                'SELECT s.idSong, s.strTitle, s.strFileName, '
+                'p.strPath, s.idAlbum, al.strAlbum, '
+                + artist_expr + extra + ' ' + base + order +
+                'LIMIT ? OFFSET ?',
+                params + [count, start]).fetchall()
+            return ([{'id_song': r[0], 'title': r[1] or '',
+                       'file_name': r[2] or '', 'path': r[3] or '',
+                       'id_album': r[4], 'album': r[5] or '',
+                       'artist': r[6] or '', 'track': r[7],
+                       'duration': r[8]} for r in rows],
+                    total, 'item')
+        finally:
+            conn.close()
+
+    def _search_didl(self, rows, mode, host):
+        if not host or not re.fullmatch(
+                r'[A-Za-z0-9.\-:\[\]]+', host):
+            host = f'{self.advertise_ip}:{self.args.port}'
+        mime = {'.flac': 'audio/flac', '.mp3': 'audio/mpeg',
+                '.m4a': 'audio/mp4', '.aac': 'audio/aac',
+                '.wav': 'audio/wav', '.ogg': 'audio/ogg',
+                '.opus': 'audio/opus', '.dsf': 'audio/x-dsf',
+                '.dff': 'audio/x-dff', '.aif': 'audio/aiff',
+                '.aiff': 'audio/aiff', '.wma': 'audio/x-ms-wma'}
+        parts = ['<DIDL-Lite '
+                 'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+                 'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+                 'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">']
+        found = {}
+        for row in rows:
+            if mode == 'container':
+                object_id = base64.b64encode(
+                    f"musicdb://albums/{row['id_album']}/"
+                    .encode()).decode()
+                parts.append(
+                    f'<container id="{object_id}" parentID="0" '
+                    f'restricted="1" '
+                    f'childCount="{row["child_count"]}" '
+                    'searchable="1">'
+                    f'<dc:title>{html.escape(row["album"])}'
+                    '</dc:title>'
+                    '<upnp:class>object.container.album.musicAlbum'
+                    '</upnp:class></container>')
+                continue
+            ext = os.path.splitext(row['file_name'])[1].lower()
+            object_id = base64.b64encode(
+                f"musicdb://songs/{row['id_song']}{ext}"
+                .encode()).decode()
+            parent_id = base64.b64encode(
+                f"musicdb://albums/{row['id_album']}/"
+                .encode()).decode()
+            full_path = row['path'] + row['file_name']
+            md5 = hashlib.md5(full_path.encode()).hexdigest()
+            found[md5] = object_id
+            url = (f'http://{host}/%25/{md5}/'
+                   + urllib.parse.quote(row['file_name']))
+            duration = ''
+            if row.get('duration'):
+                secs = int(row['duration'])
+                duration = (f' duration="{secs // 3600}:'
+                            f'{(secs % 3600) // 60:02d}:'
+                            f'{secs % 60:02d}"')
+            track = (f'<upnp:originalTrackNumber>{row["track"]}'
+                     '</upnp:originalTrackNumber>'
+                     if row.get('track') else '')
+            parts.append(
+                f'<item id="{object_id}" parentID="{parent_id}" '
+                'restricted="1">'
+                f'<dc:title>{html.escape(row["title"])}</dc:title>'
+                '<upnp:class>object.item.audioItem.musicTrack'
+                '</upnp:class>'
+                f'<upnp:artist>{html.escape(row["artist"])}'
+                '</upnp:artist>'
+                f'<upnp:album>{html.escape(row["album"])}'
+                '</upnp:album>' + track +
+                f'<res protocolInfo="http-get:*:'
+                f'{mime.get(ext, "audio/*")}:*"{duration}>'
+                f'{html.escape(url)}</res></item>')
+        parts.append('</DIDL-Lite>')
+        if found:
+            with self.url_map_lock:
+                changed = any(self.url_map.get(k) != v
+                              for k, v in found.items())
+                if changed:
+                    self.url_map.update(found)
+                    self.url_map_dirty = True
+        return ''.join(parts)
+
     def handle_browse(self, args, prefetch=False, host=None):
         """Coalesce duplicate in-flight requests; prefetch next pages."""
         object_id = args.get('ObjectID', '0')
@@ -3270,6 +3548,17 @@ def cd_scpd():
             ('NumberReturned', 'out', 'A_ARG_TYPE_Count'),
             ('TotalMatches', 'out', 'A_ARG_TYPE_Count'),
             ('UpdateID', 'out', 'A_ARG_TYPE_UpdateID')]),
+        _action('Search', [
+            ('ContainerID', 'in', 'A_ARG_TYPE_ObjectID'),
+            ('SearchCriteria', 'in', 'A_ARG_TYPE_SearchCriteria'),
+            ('Filter', 'in', 'A_ARG_TYPE_Filter'),
+            ('StartingIndex', 'in', 'A_ARG_TYPE_Index'),
+            ('RequestedCount', 'in', 'A_ARG_TYPE_Count'),
+            ('SortCriteria', 'in', 'A_ARG_TYPE_SortCriteria'),
+            ('Result', 'out', 'A_ARG_TYPE_Result'),
+            ('NumberReturned', 'out', 'A_ARG_TYPE_Count'),
+            ('TotalMatches', 'out', 'A_ARG_TYPE_Count'),
+            ('UpdateID', 'out', 'A_ARG_TYPE_UpdateID')]),
         _action('GetSearchCapabilities', [
             ('SearchCaps', 'out', 'SearchCapabilities')]),
         _action('GetSortCapabilities', [
@@ -3287,6 +3576,7 @@ def cd_scpd():
             ('A_ARG_TYPE_Index', 'ui4', 'no'),
             ('A_ARG_TYPE_Count', 'ui4', 'no'),
             ('A_ARG_TYPE_SortCriteria', 'string', 'no'),
+            ('A_ARG_TYPE_SearchCriteria', 'string', 'no'),
             ('A_ARG_TYPE_Result', 'string', 'no'),
             ('A_ARG_TYPE_UpdateID', 'ui4', 'no'),
             ('SearchCapabilities', 'string', 'no'),
@@ -3870,6 +4160,14 @@ input[type=number]{width:100%;box-sizing:border-box}
 </select></label>
 <span class="note">デフォルト：無効</span> <span class="item-btns" data-item="gzip_didl_mode"></span></p>
 
+<h2>検索（UPnP Search）</h2>
+<p class="note">DLNAクライアントの検索（ContentDirectory Search）に、プロキシがKodiの音楽DB（MyMusic*.db）を読み取り専用で引いて応答します。曲名・アーティスト・アルバム・ジャンルの部分一致検索に対応します。検索が来たかどうかはプロキシのログに Search として残ります（検索語も記録されます）。変更は即時反映され、再起動は不要です。無効にすると検索できないサーバーとして振る舞います。</p>
+<p><label>検索 <select id="searchEnabled" onchange="saveSearchEnabled()">
+<option value="on">有効</option>
+<option value="off">無効</option>
+</select></label>
+<span class="note">デフォルト：有効</span> <span class="item-btns" data-item="search_enabled"></span></p>
+
 <h2>プロキシ再起動</h2>
 <p class="note">設定を保存してからプロキシ自身を再起動します。再起動中は数秒間、閲覧と再生が止まります。</p>
 <p><button onclick="restartProxy()">プロキシを再起動</button></p>
@@ -3916,7 +4214,7 @@ async function load(){
   let c;try{c=await fetchJson('/settings/api/config');}catch(e){msg('設定の読み込みに失敗しました: '+e);return;}
   $('name').value=c.name||'';$('name').placeholder=c.default_name;
   entries=c.entries||[];pinned=c.pinned_entries||[];$('pinnedPages').value=c.pinned_pages??20;$('autoMax').value=c.auto_max??32;$('autoPages').value=c.auto_pages??20;renderEntries();renderPinned();
-  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
+  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';$('searchEnabled').value=c.search_enabled===false?'off':'on';itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
   const ip=$('iconPreview');
   ip.style.display=c.icon?'block':'none';
   $('iconDropText').style.display=c.icon?'none':'';
@@ -4135,6 +4433,13 @@ async function saveFilterDidlMode(){
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({mode})});
   msg(r.ok?'DIDL Filter制限モードを保存しました（即時反映）':'保存に失敗しました');
+}
+async function saveSearchEnabled(){
+  const enabled=$('searchEnabled').value==='on';
+  const r=await fetch('/settings/api/maintenance/search',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({enabled})});
+  msg(r.ok?'検索設定を保存しました（即時反映）':'保存に失敗しました');
 }
 async function restartProxy(){
   if(!confirm('設定を保存してプロキシを再起動します。再起動中は数秒間、閲覧と再生が止まります。よろしいですか？'))return;
@@ -5153,6 +5458,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.proxy.config.get('ipv6_enabled')),
                 'filter_didl_mode': self.proxy.filter_didl_mode(),
                 'gzip_didl_mode': self.proxy.gzip_didl_mode(),
+                'search_enabled': self.proxy.search_enabled(),
                 'item_history':
                     self.proxy.item_history_counts(),
                 'version': VERSION,
@@ -5355,6 +5661,12 @@ class Handler(BaseHTTPRequestHandler):
                         json.loads(body or b'{}').get('mode'))
                     self.send_json({'ok': True, **result})
                     return
+                elif path == ('/settings/api/maintenance/'
+                              'search'):
+                    result = self.proxy.save_search_enabled(
+                        json.loads(body or b'{}').get('enabled'))
+                    self.send_json({'ok': True, **result})
+                    return
                 elif path == '/settings/api/config/item':
                     data = json.loads(body or b'{}')
                     result = self.proxy.config_item_action(
@@ -5440,6 +5752,25 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.proxy.rewrite_media_urls(
                     body, self.headers.get('Host'))
                 self.send_body(body)
+            elif (path == '/ContentDirectory/control'
+                  and action == 'Search'
+                  and self.proxy.search_enabled()):
+                self.send_body(self.proxy.handle_search(
+                    args, host=self.headers.get('Host')))
+            elif (path == '/ContentDirectory/control'
+                  and action == 'GetSearchCapabilities'):
+                caps = (self.proxy.SEARCH_CAPS
+                        if self.proxy.search_enabled() else '')
+                log(f'GetSearchCapabilities -> {caps!r}')
+                self.send_body((
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<s:Envelope '
+                    'xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+                    f'<s:Body><u:GetSearchCapabilitiesResponse '
+                    f'xmlns:u="{CD_TYPE}">'
+                    f'<SearchCaps>{caps}</SearchCaps>'
+                    '</u:GetSearchCapabilitiesResponse>'
+                    '</s:Body></s:Envelope>').encode('utf-8'))
             elif path == '/ContentDirectory/control':
                 status, ctype, raw = self.proxy.upstream.post_cd(
                     body, soap_action)
