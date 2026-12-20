@@ -37,6 +37,7 @@ import argparse
 import base64
 import copy
 import email.utils
+import gzip
 import hashlib
 import html
 import http.client
@@ -68,8 +69,26 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.18.0'
+VERSION = '0.21.2'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.21.2: note filter3 album art may not refresh
+# on fidata; kept as an option, default filter1.
+# v0.21.1: note filter2/3 played on fidata
+# (verification still limited; default stays filter1).
+# v0.21.0: gzip force mode and Filter restriction
+# 2/3 selectable again for other client environments
+# (fidata defaults unchanged: filter1, gzip off).
+# v0.20.2: remove unusable drag/default/undo/redo
+# buttons from the unclassified row.
+# v0.20.1: one-second toast above the pressed
+# default/undo/redo button.
+# v0.20.0: per-item default/Undo/Redo for settings
+# (icons, password, and KODI-tool inputs excluded;
+# image-conversion settings as one whole item),
+# replacing the v0.19.0 whole-config buttons.
+# v0.19.0: fidata-verified defaults (Filter restriction
+# on, gzip off) and optional auto gzip for clients
+# that declare Accept-Encoding: gzip.
 # v0.18.0: root menu speed: playlist catalog cached
 # 60 s, expand/resolve cache served stale while a
 # background thread refreshes it, root build time
@@ -472,10 +491,20 @@ def browse_response_body(result, returned, total, update_id):
 
 
 
-FILTER_DIDL_FIELDS = (
-    'dc:title,upnp:class,upnp:artist,upnp:album,'
-    'dc:date,upnp:originalTrackNumber,upnp:publisher,'
-    'upnp:episodeSeason,upnp:artwork,upnp:albumArtURI,res')
+FILTER_DIDL_FIELDS = {
+    'filter1': (
+        'dc:title,upnp:class,upnp:artist,upnp:album,'
+        'dc:date,upnp:originalTrackNumber,upnp:publisher,'
+        'upnp:episodeSeason,upnp:artwork,upnp:albumArtURI,res'),
+    'filter2': (
+        'dc:title,upnp:class,upnp:artist,upnp:album,'
+        'dc:date,upnp:originalTrackNumber,'
+        'upnp:albumArtURI,res'),
+    'filter3': (
+        'dc:title,upnp:class,upnp:artist,upnp:album,'
+        'dc:date,upnp:originalTrackNumber,upnp:publisher,'
+        'upnp:episodeSeason,upnp:artwork,upnp:albumArtURI,res,'
+        'res@protocolInfo,res@size,res@duration')}
 
 
 def decode_object_id(object_id):
@@ -689,7 +718,8 @@ class Proxy:
                        'auto_max': None, 'auto_pages': None,
                        'playlist_dir': '~/.kodi/userdata/playlists/music',
                        'ipv6_enabled': False,
-                       'filter_didl_mode': 'off',
+                       'filter_didl_mode': 'filter1',
+                       'gzip_didl_mode': 'off',
                        'kodi_restart_history': [],
                        'registered_addons': [],
                        'kodi_jsonrpc_port': 8080,
@@ -705,6 +735,9 @@ class Proxy:
                        'video_library_mode': 'head',
                        'music_library_ui_pos': 'head',
                        'video_library_ui_pos': 'head'}
+        self.default_config = copy.deepcopy(self.config)
+        self.config_history = {}
+        self.last_saved_snapshot = None
         self.ssdp = None
         self.kodi_restart_lock = threading.Lock()
         self.kodi_restart_state = {'running': False}
@@ -732,6 +765,7 @@ class Proxy:
         threading.Thread(target=self._event_subscription_saver,
                          daemon=True).start()
         self._load_config()
+        self._load_config_history()
         self._load_seen_containers()
         threading.Thread(target=self._seen_containers_saver,
                          daemon=True).start()
@@ -763,7 +797,147 @@ class Proxy:
         except Exception as exc:
             log(f'settings load failed ({exc}); using defaults')
 
-    def _save_config(self):
+    def _config_snapshot(self):
+        snapshot = copy.deepcopy(self.config)
+        snapshot.pop('kodi_jsonrpc_password', None)
+        return snapshot
+
+    def _history_path(self):
+        return os.path.join(
+            os.path.dirname(self.config_path),
+            'config-history.json')
+
+    def _load_config_history(self):
+        try:
+            with open(self._history_path(),
+                      encoding='utf-8') as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                for key, value in data.items():
+                    if key in self.ITEM_KEYS and isinstance(
+                            value, dict):
+                        self.config_history[key] = {
+                            'undo': list(
+                                value.get('undo') or [])[-20:],
+                            'redo': list(
+                                value.get('redo') or [])[-20:]}
+        except Exception:
+            pass
+        self.last_saved_snapshot = self._config_snapshot()
+
+    def _save_config_history(self):
+        try:
+            os.makedirs(os.path.dirname(self.config_path),
+                        exist_ok=True)
+            tmp = self._history_path() + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as fh:
+                json.dump(self.config_history, fh,
+                          ensure_ascii=False)
+            os.replace(tmp, self._history_path())
+            os.chmod(self._history_path(), 0o600)
+        except OSError:
+            pass
+
+    ITEM_KEYS = (
+        'name', 'pinned_pages', 'auto_max', 'auto_pages',
+        'pinned_entries', 'dummy_folder', 'unclassified_mode',
+        'unclassified_sort', 'music_library_mode',
+        'video_library_mode', 'virtual_tree',
+        'kodi_jsonrpc_username', 'kodi_jsonrpc_port',
+        'registered_addons', 'ipv6_enabled',
+        'filter_didl_mode', 'gzip_didl_mode')
+    ITEM_DEFAULTS = {
+        'pinned_pages': 20, 'auto_max': 32, 'auto_pages': 20}
+
+    def _item_value(self, key, config=None):
+        config = self.config if config is None else config
+        if key == 'virtual_tree':
+            return {
+                'virtual_folders': copy.deepcopy(
+                    config.get('virtual_folders') or []),
+                'virtual_assignments': copy.deepcopy(
+                    config.get('virtual_assignments') or []),
+                'root_order': copy.deepcopy(
+                    config.get('root_order') or [])}
+        return copy.deepcopy(config.get(key))
+
+    def _item_default(self, key):
+        if key in self.ITEM_DEFAULTS:
+            return self.ITEM_DEFAULTS[key]
+        if key == 'virtual_tree':
+            return {'virtual_folders': [],
+                    'virtual_assignments': [],
+                    'root_order': []}
+        return copy.deepcopy(self.default_config.get(key))
+
+    def _apply_item_value(self, key, value):
+        if key == 'virtual_tree':
+            for sub in ('virtual_folders',
+                        'virtual_assignments', 'root_order'):
+                self.config[sub] = copy.deepcopy(
+                    (value or {}).get(sub) or [])
+        else:
+            self.config[key] = copy.deepcopy(value)
+        self.catalog_cache = (0.0, None)
+        self.expand_cache.clear()
+
+    def config_item_action(self, key, action):
+        if key not in self.ITEM_KEYS:
+            raise ValueError('unknown settings item')
+        with self.config_lock:
+            history = self.config_history.setdefault(
+                key, {'undo': [], 'redo': []})
+            current = self._item_value(key)
+            if action == 'undo':
+                if not history['undo']:
+                    raise ValueError('戻せる変更がありません')
+                value = history['undo'].pop()
+                history['redo'].append(current)
+            elif action == 'redo':
+                if not history['redo']:
+                    raise ValueError('やり直せる変更がありません')
+                value = history['redo'].pop()
+                history['undo'].append(current)
+            elif action == 'default':
+                value = self._item_default(key)
+                if value != current:
+                    history['undo'].append(current)
+                    history['undo'] = history['undo'][-20:]
+                    history['redo'] = []
+            else:
+                raise ValueError('unknown action')
+            self._apply_item_value(key, value)
+            self._save_config(record=False)
+            self._save_config_history()
+        self._announce()
+        return {'item': key, 'undo': len(history['undo']),
+                'redo': len(history['redo'])}
+
+    def item_history_counts(self):
+        return {
+            key: [len(self.config_history.get(
+                      key, {}).get('undo') or []),
+                  len(self.config_history.get(
+                      key, {}).get('redo') or [])]
+            for key in self.ITEM_KEYS}
+
+    def _save_config(self, record=True):
+        snapshot = self._config_snapshot()
+        if record and self.last_saved_snapshot is not None:
+            changed = False
+            for key in self.ITEM_KEYS:
+                old = self._item_value(
+                    key, self.last_saved_snapshot)
+                if old != self._item_value(key, snapshot):
+                    history = self.config_history.setdefault(
+                        key, {'undo': [], 'redo': []})
+                    history['undo'].append(old)
+                    history['undo'] = history['undo'][-20:]
+                    history['redo'] = []
+                    changed = True
+            if changed:
+                self._save_config_history()
+        self.last_saved_snapshot = snapshot
         os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
         tmp = self.config_path + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as fh:
@@ -1510,17 +1684,33 @@ class Proxy:
 
     def filter_didl_mode(self):
         mode = str(self.config.get('filter_didl_mode') or 'off')
-        return mode if mode in ('off', 'filter1') else 'off'
+        return mode if mode in (
+            'off', 'filter1', 'filter2', 'filter3') else 'off'
 
     def save_filter_didl_mode(self, mode):
         mode = str(mode or 'off')
-        if mode not in ('off', 'filter1'):
+        if mode not in ('off', 'filter1', 'filter2', 'filter3'):
             raise ValueError('invalid filter DIDL mode')
         with self.config_lock:
             self.config['filter_didl_mode'] = mode
             self._save_config()
         log(f'settings: filter DIDL mode={mode}')
         return {'filter_didl_mode': mode}
+
+    def gzip_didl_mode(self):
+        mode = str(self.config.get('gzip_didl_mode') or 'off')
+        return mode if mode in (
+            'off', 'auto', 'force') else 'off'
+
+    def save_gzip_didl_mode(self, mode):
+        mode = str(mode or 'off')
+        if mode not in ('off', 'auto', 'force'):
+            raise ValueError('invalid gzip DIDL mode')
+        with self.config_lock:
+            self.config['gzip_didl_mode'] = mode
+            self._save_config()
+        log(f'settings: gzip DIDL mode={mode}')
+        return {'gzip_didl_mode': mode}
 
     def _announce(self):
         if self.ssdp is not None and self.ssdp.sock is not None:
@@ -2909,12 +3099,13 @@ class Proxy:
             args = dict(args)
             args['ObjectID'] = target
             return self.handle_browse(args, prefetch=prefetch, host=host)
-        if (self.filter_didl_mode() == 'filter1'
+        filter_mode = self.filter_didl_mode()
+        if (filter_mode in FILTER_DIDL_FIELDS
                 and args.get('BrowseFlag',
                              'BrowseDirectChildren')
                 == 'BrowseDirectChildren'):
             args = dict(args)
-            args['Filter'] = FILTER_DIDL_FIELDS
+            args['Filter'] = FILTER_DIDL_FIELDS[filter_mode]
         flag = args.get('BrowseFlag', 'BrowseDirectChildren')
         filter_ = args.get('Filter', '*')
         start = int(args.get('StartingIndex') or 0)
@@ -3514,7 +3705,7 @@ input[type=number]{width:100%;box-sizing:border-box}
 <div class="tab active" id="tab-main">
 
 <h2>サーバー名とアイコン</h2>
-<p>名前: <input type="text" id="name" placeholder="(空欄で既定名)" onchange="save()"></p>
+<p>名前: <input type="text" id="name" placeholder="(空欄で既定名)" onchange="save()"> <span class="item-btns" data-item="name"></span></p>
 <p>アイコン:</p>
 <div class="image-drop" id="iconDrop">
 <span class="placeholder" id="iconDropText">ドラッグ＆ドロップ・クリックして選択も可能</span>
@@ -3529,10 +3720,10 @@ input[type=number]{width:100%;box-sizing:border-box}
 <div class="tab" id="tab-cache">
 <h2>プロキシキャッシュ設定</h2>
 <p class="note">ライブラリ更新などでキャッシュを消した後、固定したリストと最近開いたリストを裏で作り直します。固定は最大3件、ページ数は最大50です。</p>
-<p>固定分の先読みページ数: <input type="number" id="pinnedPages" min="0" max="50"></p>
-<p>自動分の最大件数: <input type="number" id="autoMax" min="0" max="32">
-自動分の先読みページ数: <input type="number" id="autoPages" min="0" max="50"></p>
-<h2>固定するリスト（最大3件）</h2>
+<p>固定分の先読みページ数: <input type="number" id="pinnedPages" min="0" max="50"> <span class="item-btns" data-item="pinned_pages"></span></p>
+<p>自動分の最大件数: <input type="number" id="autoMax" min="0" max="32"> <span class="item-btns" data-item="auto_max"></span></p>
+<p>自動分の先読みページ数: <input type="number" id="autoPages" min="0" max="50"> <span class="item-btns" data-item="auto_pages"></span></p>
+<h2>固定するリスト（最大3件） <span class="item-btns" data-item="pinned_entries"></span></h2>
 <div id="pinned"></div>
 <p><button class="primary" onclick="save()">設定を保存</button></p>
 <h2>固定するリストを選ぶ（Kodiの階層から選ぶ）</h2>
@@ -3555,7 +3746,9 @@ input[type=number]{width:100%;box-sizing:border-box}
 <input type="text" id="playlistSubfolder" value="smart"></label></p>
 </section>
 <section class="tool-section">
-<h2>1.5 画像変換設定</h2>
+<h2>1.5 画像変換設定 <button onclick="imgConvAction('default',this)">デフォルト</button>
+<button id="imgConvUndoBtn" onclick="imgConvAction('undo',this)">元に戻す</button>
+<button id="imgConvRedoBtn" onclick="imgConvAction('redo',this)">やり直す</button></h2>
 <div class="image-drop" id="imageDrop" title="クリックして画像を選択">
 <span class="placeholder" id="imageDropText">ドラッグ＆ドロップ・クリックして選択も可能</span>
 <img id="imagePreview" alt="" style="display:none">
@@ -3621,11 +3814,12 @@ input[type=number]{width:100%;box-sizing:border-box}
 <p><button class="undoBtn" onclick="undoDrag()">戻る</button>
 <button class="redoBtn" onclick="redoDrag()">進む</button>
 <span class="note">ドラッグ＆ドロップ操作を10ステップまで戻せます</span></p>
+<p>仮想フォルダ・割り当て・並び順: <span class="item-btns" data-item="virtual_tree"></span></p>
 <p>ダミーフォルダ名: <input type="text" id="dummyFolder" value="smart" onchange="vfSaveRootSettings()">
-<span class="note">Kodi標準のプレイリストフォルダ配下。対象はこのフォルダ内のスマートプレイリストのみです</span></p>
+<span class="item-btns" data-item="dummy_folder"></span> <span class="note">Kodi標準のプレイリストフォルダ配下。対象はこのフォルダ内のスマートプレイリストのみです</span></p>
 <p>未分類の表示: <select id="unclassifiedMode" onchange="vfSaveRootSettings()">
 <option value="show">表示</option><option value="hide">非表示</option>
-<option value="expand">ルート直下展開表示</option></select></p>
+<option value="expand">ルート直下展開表示</option></select> <span class="item-btns" data-item="unclassified_mode"></span></p>
 <div id="vfolderRootDrop" class="vf-folder" style="text-align:center">
 <span class="note">フォルダをここへドラッグ＆ドロップすると、フォルダ外（最上位）へ移動します</span>
 </div>
@@ -3637,14 +3831,15 @@ input[type=number]{width:100%;box-sizing:border-box}
 <h2>KODIアドオン実行</h2>
 <p class="note">KodiのWebサーバー（JSON-RPC）が有効な環境でのみ使えます。実行可能なアドオン一覧を取得して最大3件まで登録し、ここから実行できます。ライブラリ更新など、Kodi側で実行しているアドオンの起動に使ってください。</p>
 <div class="form-grid3" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:1em">
-<label>ユーザー名<br><input type="text" id="kodiRpcUser" autocomplete="off" style="width:100%;box-sizing:border-box"></label>
+<label>ユーザー名<br><input type="text" id="kodiRpcUser" autocomplete="off" style="width:100%;box-sizing:border-box"></label><span><span class="item-btns" data-item="kodi_jsonrpc_username"></span></span>
 <label>パスワード<br><input type="password" id="kodiRpcPassword" autocomplete="new-password" placeholder="(変更する場合のみ入力)" style="width:100%;box-sizing:border-box"></label>
-<label>ポート<br><input type="number" id="kodiRpcPort" min="1" max="65535" value="8080" style="width:100%;box-sizing:border-box"></label>
+<label>ポート<br><input type="number" id="kodiRpcPort" min="1" max="65535" value="8080" style="width:100%;box-sizing:border-box"></label><span><span class="item-btns" data-item="kodi_jsonrpc_port"></span></span>
 </div>
 <p><button onclick="saveKodiCredentials()">認証情報を保存</button>
 <button class="danger" onclick="clearKodiCredentials()">認証情報を削除</button>
 <span class="note" id="kodiRpcState"></span></p>
 <p class="note">パスワードは設定ファイルに保存されます（ファイル権限は所有者のみ読み書き可にします）。設定画面自体に認証は無いため、LAN内のみで使う前提は従来どおりです。保存済みパスワードは画面へ表示しません。</p>
+<p>登録済みアドオン: <span class="item-btns" data-item="registered_addons"></span></p>
 <div id="registeredAddons"></div>
 <p><button onclick="loadKodiAddons()">アドオン一覧を取得</button>
 <button onclick="saveAddonRegistration()">登録を保存</button></p>
@@ -3654,15 +3849,26 @@ input[type=number]{width:100%;box-sizing:border-box}
 
 <div class="tab" id="tab-maintenance">
 <h2>IPv6対応</h2>
-<p><label><input type="checkbox" id="ipv6Enabled"> IPv6対応を有効にする（変更後はプロキシ再起動が必要）</label></p>
+<p><label><input type="checkbox" id="ipv6Enabled"> IPv6対応を有効にする（変更後はプロキシ再起動が必要）</label> <span class="item-btns" data-item="ipv6_enabled"></span></p>
 <p><button class="primary" onclick="save()">設定を保存</button></p>
 
 <h2>DIDL Filter制限</h2>
-<p class="note">プロキシからKodiへ一覧を要求するとき、必要なメタデータ項目だけを指定（Filter制限）して、最初から小さい応答を受け取ります。VPN経由など転送量が効く場面で一覧表示が軽くなります。変更は即時反映され、再起動は不要です。表示・並び替え・キュー追加・再生に影響が出た場合は、無効に戻してください。</p>
+<p class="note">プロキシからKodiへ一覧を要求するとき、必要なメタデータ項目だけを指定（Filter制限）して、最初から小さい応答を受け取ります。VPN経由など転送量が効く場面で一覧表示が軽くなります。変更は即時反映され、再起動は不要です。表示・並び替え・キュー追加・再生に影響が出た場合は、無効に戻してください。制限2は表示・再生に必要な項目のみに絞る強い制限、制限3は制限1に再生用属性の明示指定を加えたものです。制限2・3とも検証は不十分ですが、fidataでも動作（再生）しました。ただし制限3ではアルバムアートが更新されない場合があります。安全性の高い制限1をデフォルトにしています。</p>
 <p><label>Filter制限 <select id="filterDidlMode" onchange="saveFilterDidlMode()">
 <option value="off">無効</option>
 <option value="filter1">有効（制限1）</option>
-</select></label></p>
+<option value="filter2">有効（制限2）</option>
+<option value="filter3">有効（制限3）</option>
+</select></label>
+<span class="note">デフォルト：有効（制限1）</span> <span class="item-btns" data-item="filter_didl_mode"></span></p>
+<h2>DIDL圧縮（gzip）</h2>
+<p class="note">一覧応答をgzip圧縮して転送量を減らします。自動は、クライアントが Accept-Encoding: gzip を申告した場合のみ圧縮します。fidataは申告しないため影響を受けません。対応クライアントではVPN経由の一覧表示が大幅に軽くなります。強制有効は申告の有無にかかわらず圧縮します。fidataでは一覧が表示されなくなることを確認済みです。変更は即時反映され、再起動は不要です。</p>
+<p><label>DIDL圧縮 <select id="gzipDidlMode" onchange="saveGzipDidlMode()">
+<option value="off">無効</option>
+<option value="auto">自動（申告時のみ）</option>
+<option value="force">強制有効</option>
+</select></label>
+<span class="note">デフォルト：無効</span> <span class="item-btns" data-item="gzip_didl_mode"></span></p>
 
 <h2>プロキシ再起動</h2>
 <p class="note">設定を保存してからプロキシ自身を再起動します。再起動中は数秒間、閲覧と再生が止まります。</p>
@@ -3710,7 +3916,7 @@ async function load(){
   let c;try{c=await fetchJson('/settings/api/config');}catch(e){msg('設定の読み込みに失敗しました: '+e);return;}
   $('name').value=c.name||'';$('name').placeholder=c.default_name;
   entries=c.entries||[];pinned=c.pinned_entries||[];$('pinnedPages').value=c.pinned_pages??20;$('autoMax').value=c.auto_max??32;$('autoPages').value=c.auto_pages??20;renderEntries();renderPinned();
-  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'off';renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
+  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
   const ip=$('iconPreview');
   ip.style.display=c.icon?'block':'none';
   $('iconDropText').style.display=c.icon?'none':'';
@@ -3841,6 +4047,87 @@ async function save(){
       ipv6_enabled:$('ipv6Enabled').checked,pinned_entries:pinned,pinned_pages:+$('pinnedPages').value,auto_max:+$('autoMax').value,auto_pages:+$('autoPages').value})});
   msg(r.ok?'保存しました':'保存に失敗しました');
   return r.ok;
+}
+let itemHistory={};
+function renderItemButtons(){
+ document.querySelectorAll('.item-btns').forEach(span=>{
+  const key=span.dataset.item;span.innerHTML='';
+  const counts=itemHistory[key]||[0,0];
+  [['デフォルト','default',false],['元に戻す','undo',!counts[0]],['やり直す','redo',!counts[1]]].forEach(([label,action,disabled])=>{
+   const b=document.createElement('button');b.textContent=label;b.disabled=disabled;
+   b.onclick=()=>configItemAction(key,action,b);span.appendChild(b);
+  });
+ });
+}
+function showButtonToast(button,text){
+ if(!button)return;
+ const rect=button.getBoundingClientRect();
+ const toast=document.createElement('div');
+ toast.textContent=text;
+ toast.style.cssText='position:fixed;z-index:9999;pointer-events:none;'
+  +'background:#0e7c86;color:#fff;font-weight:bold;padding:.3em .7em;'
+  +'border-radius:.4em;white-space:nowrap;transform:translate(-50%,-100%)';
+ toast.style.left=(rect.left+rect.width/2)+'px';
+ toast.style.top=(rect.top-6)+'px';
+ document.body.appendChild(toast);
+ setTimeout(()=>toast.remove(),1000);
+}
+async function configItemAction(key,action,button){
+ if(action==='default'&&['pinned_entries','registered_addons','virtual_tree'].includes(key)
+   &&!confirm('この項目をデフォルト（空）に戻します。よろしいですか？'))return;
+ const r=await fetch('/settings/api/config/item',{method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({item:key,action})});
+ const data=await r.json().catch(()=>({}));
+ if(r.ok&&data.ok){showButtonToast(button,(button?button.textContent:'')+'実行しました');msg(action==='undo'?'元に戻しました':action==='redo'?'やり直しました':'デフォルトに戻しました');load();loadVirtualFolders();}
+ else msg('失敗しました: '+(data.error||r.status));
+}
+let imgConvUndo=[],imgConvRedo=[],imgConvLast=null;
+function imgConvSnapshot(){
+ const img=$('imagePreview');
+ return {width:$('imgWidth').value,height:$('imgHeight').value,
+  format:$('imgFormat').value,quality:$('imgQuality').value,
+  src:(img.style.display!=='none'&&img.src)?img.src:''};
+}
+function imgConvApply(snap){
+ $('imgWidth').value=snap.width;$('imgHeight').value=snap.height;
+ $('imgFormat').value=snap.format;$('imgQuality').value=snap.quality;
+ const img=$('imagePreview');
+ if(snap.src){img.src=snap.src;img.style.display='block';$('imageDropText').style.display='none';}
+ else{img.removeAttribute('src');img.style.display='none';$('imageDropText').style.display='';}
+ imgConvLast=imgConvSnapshot();imgConvButtons();updatePlaylistPreview();
+}
+function imgConvButtons(){
+ $('imgConvUndoBtn').disabled=!imgConvUndo.length;
+ $('imgConvRedoBtn').disabled=!imgConvRedo.length;
+}
+function imgConvChanged(){
+ const snap=imgConvSnapshot();
+ if(imgConvLast&&JSON.stringify(snap)!==JSON.stringify(imgConvLast)){
+  imgConvUndo.push(imgConvLast);imgConvUndo=imgConvUndo.slice(-20);
+  imgConvRedo=[];
+ }
+ imgConvLast=snap;imgConvButtons();
+}
+function imgConvAction(action,button){
+ const current=imgConvSnapshot();
+ if(action==='default'){
+  imgConvUndo.push(current);imgConvRedo=[];
+  imgConvApply({width:'512',height:'512',format:'image/png',quality:'95',src:''});
+ }else if(action==='undo'&&imgConvUndo.length){
+  imgConvRedo.push(current);imgConvApply(imgConvUndo.pop());
+ }else if(action==='redo'&&imgConvRedo.length){
+  imgConvUndo.push(current);imgConvApply(imgConvRedo.pop());
+ }
+ imgConvButtons();
+ showButtonToast(button,(button?button.textContent:'')+'実行しました');
+}
+async function saveGzipDidlMode(){
+  const mode=$('gzipDidlMode').value;
+  const r=await fetch('/settings/api/maintenance/gzip-didl',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({mode})});
+  msg(r.ok?'DIDL圧縮モードを保存しました（即時反映）':'保存に失敗しました');
 }
 async function saveFilterDidlMode(){
   const mode=$('filterDidlMode').value;
@@ -4219,6 +4506,8 @@ function libraryRow(kind){
   b.onclick=()=>vfSetLibraryMode(kind,value);
   head.appendChild(b);
  });
+ const span=document.createElement('span');span.className='item-btns';
+ span.dataset.item=kind+'_library_mode';head.appendChild(span);
  d.appendChild(head);
  return d;
 }
@@ -4315,9 +4604,6 @@ function renderVirtualTree(){
  const wrap=unclassifiedNode||document.createElement('div');wrap.className='vf-folder';
  const head=document.createElement('div');head.className='vf-head';
  const name=document.createElement('span');name.className='vf-name';name.textContent='未分類（'+un.length+'件）';head.appendChild(name);
- const handle=document.createElement('button');handle.textContent='ドラッグ＆ドロップで移動';handle.draggable=true;
- handle.ondragstart=e=>{e.dataTransfer.setData('text/plain',JSON.stringify({kind:'rootnode',key:'unclassified'}));setDragBubble(e);};
- head.appendChild(handle);
  [['昇順','asc'],['降順','desc']].forEach(([label,dir])=>{
   const b=document.createElement('button');b.textContent=label;
   if(unclassifiedSort===dir)b.className='added';
@@ -4351,6 +4637,7 @@ function renderVirtualTree(){
   if(pos!=='head')box.appendChild(libraryRow(kind));
  });
  if(!unclassifiedNode)box.appendChild(wrap);
+ renderItemButtons();
 }
 async function rebootSystem(){
  if(!confirm('Raspberry Piを再起動します。再起動中はKodiとプロキシも停止し、再生と閲覧はできなくなります。よろしいですか？'))return;
@@ -4478,7 +4765,7 @@ function renderPicker2(){
 
 let currentGenres=["J-Pop","Rock","Jazz","Classical","Electronic","Anime"];
 function esc(s){return s?s.replace(/[<>&'"]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&apos;'}[c])):"";}
-function previewPlaylistImage(input){const f=input.files&&input.files[0];if(!f)return;const r=new FileReader();r.onload=e=>{const img=$('imagePreview');img.src=e.target.result;img.style.display='block';$('imageDropText').style.display='none';};r.readAsDataURL(f);}
+function previewPlaylistImage(input){const f=input.files&&input.files[0];if(!f)return;const r=new FileReader();r.onload=e=>{const img=$('imagePreview');img.src=e.target.result;img.style.display='block';$('imageDropText').style.display='none';imgConvChanged();};r.readAsDataURL(f);}
 function setupImageDrop(){
  const zone=$('imageDrop');if(!zone||zone.dataset.ready)return;zone.dataset.ready='1';
  zone.addEventListener('click',()=>$('imageInput').click());
@@ -4732,7 +5019,7 @@ async function restorePlaylists(){
  loadPlaylistFiles();
 }
 load();
-try{addRule();setupPlaylistDrop();setupImageDrop();const tool=$('tab-tool');['input','change','click'].forEach(ev=>tool.addEventListener(ev,()=>setTimeout(updatePlaylistPreview,0)));updatePlaylistPreview();setupDropFrame($('iconDrop'),uploadIconFile);}catch(e){msg('KODIツール初期化エラー: '+e);}
+try{addRule();setupPlaylistDrop();setupImageDrop();imgConvLast=imgConvSnapshot();imgConvButtons();['imgWidth','imgHeight','imgFormat','imgQuality'].forEach(id=>$(id).addEventListener('change',imgConvChanged));const tool=$('tab-tool');['input','change','click'].forEach(ev=>tool.addEventListener(ev,()=>setTimeout(updatePlaylistPreview,0)));updatePlaylistPreview();setupDropFrame($('iconDrop'),uploadIconFile);}catch(e){msg('KODIツール初期化エラー: '+e);}
 </script></body></html>"""
 
 
@@ -4801,11 +5088,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_body(self, body, content_type='text/xml; charset="utf-8"',
                   status=200, extra=None):
+        extra = dict(extra or {})
+        accept = self.headers.get('Accept-Encoding') or ''
+        gzip_mode = self.proxy.gzip_didl_mode()
+        if (len(body) > 1024
+                and content_type.startswith('text/xml')
+                and (gzip_mode == 'force'
+                     or (gzip_mode == 'auto'
+                         and re.search(
+                             r'\bgzip\b(?!\s*;\s*q=0)',
+                             accept)))):
+            body = gzip.compress(body, compresslevel=6)
+            extra['Content-Encoding'] = 'gzip'
+            extra['Vary'] = 'Accept-Encoding'
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Server', SERVER_ID)
-        for key, value in (extra or {}).items():
+        for key, value in extra.items():
             self.send_header(key, value)
         self.end_headers()
         if self.command != 'HEAD':
@@ -4852,6 +5152,9 @@ class Handler(BaseHTTPRequestHandler):
                 'ipv6_enabled': bool(
                     self.proxy.config.get('ipv6_enabled')),
                 'filter_didl_mode': self.proxy.filter_didl_mode(),
+                'gzip_didl_mode': self.proxy.gzip_didl_mode(),
+                'item_history':
+                    self.proxy.item_history_counts(),
                 'version': VERSION,
                 'kodi_restart_history':
                     self.proxy.kodi_restart_history(),
@@ -5044,6 +5347,19 @@ class Handler(BaseHTTPRequestHandler):
                               'filter-didl'):
                     result = self.proxy.save_filter_didl_mode(
                         json.loads(body or b'{}').get('mode'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == ('/settings/api/maintenance/'
+                              'gzip-didl'):
+                    result = self.proxy.save_gzip_didl_mode(
+                        json.loads(body or b'{}').get('mode'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/config/item':
+                    data = json.loads(body or b'{}')
+                    result = self.proxy.config_item_action(
+                        str(data.get('item') or ''),
+                        str(data.get('action') or ''))
                     self.send_json({'ok': True, **result})
                     return
                 elif path == '/settings/api/vfolders':
