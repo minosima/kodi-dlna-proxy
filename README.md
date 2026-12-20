@@ -1,5 +1,14 @@
 # Kodi DLNA の前段にプロキシを置いて、閲覧高速化と再起動後のキュー再生を両立する
 
+**English summary**
+
+This is a small DLNA proxy that sits in front of Kodi when Kodi is used as a DLNA/UPnP music server (for example with the fidata app). It solves two problems without modifying Kodi itself:
+
+- **Slow browsing:** large lists (albums, songs) take seconds to open because Kodi builds each item on every Browse request. The proxy splits a page request into parallel sub-requests, caches responses in memory and on disk, and prefetches following pages, so lists open quickly.
+- **Saved queues break after a Kodi restart:** Kodi's playback URLs are resolved through an in-memory table that is only built while browsing, so after a restart every saved queue entry returns 404. The proxy rewrites playback and artwork URLs to point at itself; when Kodi returns 404, it warms up just that one item and retries, so saved queues keep playing.
+
+The proxy is a single Python script (standard library only) and runs on the same machine as Kodi, typically a Raspberry Pi. It also provides a settings page for the server name/icon and a custom root menu. The detailed documentation below is in Japanese.
+
 Kodi を DLNA サーバーとして音楽ライブラリを公開し、スマホの fidata（DLNAクライアントアプリ）で
 聴いています。Kodi を使い続ける理由は、ダミーフォルダとtbnファイルを使用することでプレイリストやスマートプレイリストに
 任意の画像を付けられて、それが DLNA クライアント側でプレイリストのアイコン
