@@ -7,7 +7,7 @@ This is a small DLNA proxy that sits in front of Kodi when Kodi is used as a DLN
 - **Slow browsing:** large lists (albums, songs) take seconds to open because Kodi builds each item on every Browse request. The proxy splits a page request into parallel sub-requests, caches responses in memory and on disk, and prefetches following pages, so lists open quickly.
 - **Saved queues break after a Kodi restart:** Kodi's playback URLs are resolved through an in-memory table that is only built while browsing, so after a restart every saved queue entry returns 404. The proxy rewrites playback and artwork URLs to point at itself; when Kodi returns 404, it warms up just that one item and retries, so saved queues keep playing.
 
-The proxy is a single Python script (standard library only) and runs on the same machine as Kodi, typically a Raspberry Pi. It also provides a settings page for the server name/icon and a custom root menu. The detailed documentation below is in Japanese.
+The proxy is a single Python script (standard library only) and runs on the same machine as Kodi, typically a Raspberry Pi. It also provides a settings page for the server name/icon and a custom root menu, plus hierarchy folders that browse the library by tag levels (decade, genre, album artist, and so on) read from Kodi's music database. The detailed documentation below is in Japanese.
 
 Kodi を DLNA サーバーとして音楽ライブラリを公開し、スマホの fidata（DLNAクライアントアプリ）で
 聴いています。Kodi を使い続ける理由は、ダミーフォルダとtbnファイルを使用することでプレイリストやスマートプレイリストに
@@ -39,7 +39,7 @@ service.repair で再起動後に全曲（約2万7千曲）分の BrowseMetadata
 ## 構成
 
 プロキシは Kodi と同じ Pi 上で動く Python スクリプト（標準ライブラリのみ、
-現在の版は v0.22.0）です。fidataからは「Kodi Proxy」という別の DLNA サーバーとして
+現在の版は v0.23.0）です。fidataからは「Kodi Proxy」という別の DLNA サーバーとして
 見え、そちらを選んで使います。
 
 - 一覧取得（Browse）は fidata → プロキシ → Kodi と中継します
@@ -191,9 +191,44 @@ Database/Textures*.db を削除するもので、画像変更が反映されな�
 場合に使います。削除後はKodiの再起動も必要で、画像は次回表示時に
 作り直されます。
 
+
+### 階層フォルダ
+
+設定画面の「階層フォルダ」タブで、Kodi の音楽DB（MyMusic*.db）を
+読み取り専用で引いて、タグの段で辿れるフォルダを作れます。
+段は年代／年、オリジナル年代／オリジナル年、アーティスト、
+アルバムアーティスト、ジャンル、作曲者、指揮者、アルバムから選んで
+組み替えでき、既定は年代 → アルバムアーティスト → アルバムです。
+階層フォルダは複数登録でき、それぞれ名前とアイコン（ドラッグ＆
+ドロップまたはクリックで選択）を付けられます。ルートメニューでの
+表示位置は「ルートメニュー管理」タブで変更でき（内容の編集は
+階層フォルダタブで行います）、未分類は折りたたみ表示にできます。
+
+年代・年の判定はアルバム単位で、1トラック目のタグで行います
+（オリジナル発売日を優先し、次に発売日）。フォルダの件数表示は
+アルバム数です。タグに年情報が無い場合の最終候補として、ライブラリへの
+追加日と、フォルダ名・ファイル名中の年（`[2026-10-11]` のような
+日付形式を優先）を使う設定もあり、どちらも既定は無効です。
+使ったフォルダには「（追加日）」「（パス）」と表示します。
+
+階層フォルダごとに、絞り込みスマートプレイリストを1つ指定できます。
+指定すると、そのプレイリストに含まれるアルバムだけを対象に階層を
+作ります（曲単位のプレイリストでもアルバム単位で対象になります）。
+指定したプレイリストが見つからない場合は、全体表示には戻さず
+空表示にします。ランダム順や上限件数のルールがあるプレイリストでは、
+開くたびに対象が変わる場合があります。
+
+制限もあります。アーティストやジャンルが複数付いた曲は、代表の
+1つ（先頭）の下にだけ表示されます。段を飛ばして表示する
+「全て」のような項目はありません。アルバムアートは Kodi の
+Webサーバー経由で取得するため、Webサーバーが無効な環境では
+表示されません。曲の再生 URL はプロキシが生成しますが、
+Kodi 側の形式と合わない場合は、その場ウォームアップで得た
+Kodi の URL で再試行して自己修正します。
+
 ### 過去バージョンの経緯（概要）
 
-このリポジトリは v0.22.0 を前提にしています。v0.9.6 で設定画面を
+このリポジトリは v0.23.0 を前提にしています。v0.9.6 で設定画面を
 タブ化し、キャッシュ再作成の対象を固定できるようにしました
 （固定は最大3件・先読み最大50ページ、自動は最大32件でページ数は
 設定画面で調整可能）。v0.9.7 では、スマートプレイリストの
@@ -221,6 +256,11 @@ v0.19.0〜v0.21.2 では、fidata で動作確認済みの値をデフォルト�
 各設定項目にデフォルト／元に戻す／やり直すを付けました。
 あわせて、クライアント環境が変わった場合の選択肢として
 DIDL圧縮（自動／強制有効）と Filter制限2・3を選べるようにしました。
+v0.23.0 では、階層フォルダ（前述）を追加しました。あわせて、
+スマートプレイリスト作成ツールのローマ字変換（「て／で」の取り違え、
+小さい仮名、「ー」、片仮名入力）を修正し、プレイリストの保存・削除・
+リストア時に閲覧キャッシュを消すようにしました（新規作成した
+プレイリストがプロキシ経由で空表示になる問題の修正です）。
 v0.22.0 では、検索（UPnP Search）にプロキシが Kodi の音楽DBを
 読み取り専用で引いて応答するようにしました。fidata は検索に
 UPnP Search を使わないため fidata では効果がありませんが、

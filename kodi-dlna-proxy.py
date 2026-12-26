@@ -46,6 +46,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import socket
 import sqlite3
 import struct
@@ -71,8 +72,126 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.22.0'
+VERSION = '0.23.0'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# prototype-hierarchy20: hierarchy/Search dc:date
+# is normalised to YYYY-MM-DD.  A year-only tag
+# (YYYY) reached fidata as-is and those songs
+# were skipped in the queue without the audio
+# ever being requested, while full dates played;
+# year-only and year-month values are padded to
+# the first of the year/month, invalid dates are
+# dropped.
+# prototype-hierarchy19: the hierarchy18 MD5-only
+# self-correction still 404ed on the real device:
+# the MD5 was right, but the file-name segment of
+# the generated URL is not in Kodi's own form
+# (the double-encoding added in hierarchy17 does
+# not match).  Warming now retries once with the
+# whole res path Kodi returned in BrowseMetadata,
+# file-name segment included, and that path is
+# remembered per ObjectID and reused verbatim in
+# later hierarchy/Search listings.
+# prototype-hierarchy18: a hierarchy/Search song
+# whose computed MD5 does not match Kodi's (path
+# spelling differences) now self-corrects: after
+# warming via BrowseMetadata, serve_media retries
+# once with the MD5 Kodi itself returned, keeping
+# the client's Range headers.  The known-good res
+# MD5 per ObjectID is remembered in memory and
+# reused when generating hierarchy/Search items,
+# so later listings carry the corrected URL.
+# prototype-hierarchy17: saving/deleting/restoring a
+# smart playlist now drops playlist-related caches
+# (Browse cache, catalog, expand, hierarchy scope),
+# so a newly saved playlist resolves to its Kodi
+# ObjectID instead of staying invisible behind a
+# cached playlist listing (47/48 resolved).  Song
+# items generated for hierarchy/Search now carry a
+# Kodi-shaped res: DLNA protocolInfo, size/bitrate
+# when the file is local, duration with .000, the
+# double-encoded file name Kodi uses, decoded track
+# number, creator/genre/date when the DB has them.
+# prototype-hierarchy16: romaji map also covers
+# small kana, long-vowel mark and katakana input.
+# prototype-hierarchy15: romaji map fix only.
+# The map had 'て' twice (te, then de) and no 'で',
+# so で passed through as hiragana and て became de.
+# prototype-hierarchy14: a hierarchy folder can be
+# scoped to one smart playlist.  Kodi is browsed for
+# the playlist contents (album/song ids parsed from
+# ObjectIDs); included songs pull in their whole
+# album.  Scope is cached 60 s and its signature is
+# part of the hierarchy cache key.
+# prototype-hierarchy13: genre lookup uses the
+# song_genre link table (MyMusic83) and still
+# accepts the older genre_song name.  The
+# representative genre follows iOrder when present.
+# Search upnp:genre uses the same table choice.
+# prototype-hierarchy12: hierarchy folders not yet
+# in root_order default to just below the head
+# Music/Video Library folders (registered positions
+# are kept; new folders follow an already-placed
+# hierarchy folder).  The unclassified section in
+# root-menu management can be collapsed, and the
+# collapsed state is kept in config.
+# prototype-hierarchy11: root-menu drag fixes.
+# Dropping a hierarchy folder onto a top-level
+# virtual folder reorders it before that folder
+# (nesting into virtual folders still refused);
+# internal row drags carry a marker type and icon
+# frames only accept real file drops, and icon
+# images are not draggable, so a row drag can no
+# longer replace a folder icon.
+# prototype-hierarchy10: hierarchy folders appear
+# in the root-menu management tree for position
+# changes only (drag to reorder; content editing
+# stays in the hierarchy-folder tab, noted beside
+# each row).  They cannot be dropped into virtual
+# folders.  Disabled folders are shown as such.
+# prototype-hierarchy9: hierarchy settings cards are
+# block layout again (the flex 'entry' class squeezed
+# them); bracketed path dates are URL-decoded and
+# outrank the dateAdded fallback; a per-folder year
+# diagnosis counts albums by year source (counts
+# only, no paths shown).
+# prototype-hierarchy8: bracketed dates in folder
+# names ([YYYY-MM-DD], [YYYY-MM], [YYYY]) are the
+# preferred path-year fallback; fallback toggles in
+# settings save immediately on change.
+# prototype-hierarchy7: hierarchy folders are
+# multiple, each with its own name (default '年代別'),
+# icon, levels and fallbacks, managed in a dedicated
+# '階層フォルダ' settings tab.  Legacy single-folder
+# config migrates to the first folder (id 'main');
+# legacy ObjectIDs proxy:hier: / proxy:hier:<token>
+# still resolve to that folder.
+# prototype-hierarchy6: the 'タグ階層' folder is back
+# in the root menu (prototype5's direct first-level
+# display reverted); its display name and icon are
+# customisable in settings (drag-and-drop icon).
+# prototype-hierarchy5: default levels decade ->
+# albumartist -> album (old default config migrated).
+# prototype-hierarchy4: hierarchy grouping is per
+# album, judged by the album's first track (disc,
+# then track); folder childCount counts albums
+# (the album container itself counts its songs).
+# prototype-hierarchy3: original-release decade/year
+# fields; decade/year prefer strOrigReleaseDate over
+# strReleaseDate, then iYear; optional (default off)
+# dateAdded / path-year fallbacks, labelled as such.
+# prototype-hierarchy2: tag-hierarchy year from
+# strReleaseDate/strOrigReleaseDate (MyMusic82+,
+# iYear removed) with iYear fallback; hierarchy
+# album/artist/song art via /hier-art/ proxy route
+# (art table -> Kodi /image/); no server-icon art.
+# v0.23.0: hierarchy folders (tag levels such as
+# decade/genre/album artist, reorderable, multiple
+# folders, optional smart-playlist scope, name/icon,
+# root-menu position); romaji conversion fixes;
+# playlist save clears browse caches; hierarchy
+# track res in Kodi form with self-correcting retry
+# and dc:date normalised to YYYY-MM-DD.
 # v0.22.0: UPnP Search answered by the proxy from
 # Kodi's music DB (read-only), with request logging
 # to verify how fidata searches; can be turned off
@@ -316,6 +435,41 @@ def log(message):
 
 def local(tag):
     return tag.rsplit('}', 1)[-1] if '}' in tag else tag
+
+
+def normalize_dc_date(value):
+    """Return a YYYY-MM-DD dc:date, or '' if unusable.
+
+    Release-date tags are often year-only (YYYY)
+    or year-month (YYYY-MM).  DLNA dc:date is a
+    full date, and a bare year reached fidata
+    as-is and got the song skipped in the queue
+    (hierarchy20), so pad to the first of the
+    year/month instead of dropping the date.
+    Separators / and . and a trailing time part
+    are tolerated; impossible dates are dropped.
+    """
+    text = str(value or '').strip()
+    match = re.match(
+        r'^(\d{4})(?:[-/.](\d{1,2}))?(?:[-/.](\d{1,2}))?'
+        r'(?:[T ].*)?$', text)
+    if not match:
+        return ''
+    year = int(match.group(1))
+    month = int(match.group(2)) if match.group(2) else 1
+    day = int(match.group(3)) if match.group(3) else 1
+    if not (year >= 1 and 1 <= month <= 12
+            and 1 <= day <= 31):
+        return ''
+    # Reject impossible days (Feb 30 etc.) without
+    # importing datetime for one check.
+    month_days = [31, 29 if year % 4 == 0 and
+                  (year % 100 != 0 or year % 400 == 0)
+                  else 28, 31, 30, 31, 30, 31, 31, 30,
+                  31, 30, 31]
+    if day > month_days[month - 1]:
+        return ''
+    return f'{year:04d}-{month:02d}-{day:02d}'
 
 
 def find_text(root, name):
@@ -653,6 +807,34 @@ class BrowseCache:
                 except OSError:
                     pass
 
+    def purge_playlists(self):
+        """Drop cached Browse pages for playlist containers.
+
+        Memory entries are keyed by ObjectID, so playlist
+        pages (the dummy-folder listing and each .xsp's
+        contents) can be picked out.  Disk entries are
+        named by a hash of the key and cannot be matched
+        back, so the disk layer is dropped whole; it is
+        rebuilt by browsing.  Returns entries removed
+        from memory.
+        """
+        removed = 0
+        with self.lock:
+            for key in list(self.entries):
+                if key and object_kind(str(key[0])) == 'playlists':
+                    _exp, body = self.entries.pop(key)
+                    self.bytes -= len(body)
+                    removed += 1
+            if self.cache_dir:
+                try:
+                    for name in os.listdir(self.cache_dir):
+                        if name.endswith('.body'):
+                            os.unlink(os.path.join(
+                                self.cache_dir, name))
+                except OSError:
+                    pass
+        return removed
+
     def stats(self):
         disk = 0
         if self.cache_dir:
@@ -708,6 +890,18 @@ class Proxy:
             if args.cache_dir else None)
         self.advertise_ip = None
         self.url_map = {}
+        # ObjectID -> MD5 of its res URL as Kodi itself
+        # returned it (register_media_urls, res only;
+        # albumArtURI MD5s must not land here).  In
+        # memory only: after a restart the first play
+        # re-learns it through warming.
+        self.res_md5_by_object = {}
+        # ObjectID -> whole res path as Kodi returned
+        # it.  The file-name segment's encoding is
+        # Kodi's own; a generated name 404s even with
+        # the right MD5 (hierarchy19), so a known path
+        # is reused verbatim.  Memory only, like above.
+        self.res_path_by_object = {}
         self.url_map_lock = threading.Lock()
         self.url_map_dirty = False
         self.media_forms_seen = set()
@@ -727,6 +921,20 @@ class Proxy:
                        'filter_didl_mode': 'filter1',
                        'gzip_didl_mode': 'off',
                        'search_enabled': True,
+                       'hierarchy_enabled': True,
+                       'hierarchy_levels': ['decade',
+                                            'albumartist',
+                                            'album'],
+                       'hierarchy_name': '',
+                       'hierarchy_icon_file': '',
+                       # prototype5 leftover; ignored now,
+                       # kept so an old config is harmless.
+                       'hierarchy_root_custom': {},
+                       'hierarchy_year_dateadded_fallback': False,
+                       'hierarchy_year_path_fallback': False,
+                       # None = not migrated yet; a list
+                       # (possibly empty) is authoritative.
+                       'hierarchy_folders': None,
                        'kodi_restart_history': [],
                        'registered_addons': [],
                        'kodi_jsonrpc_port': 8080,
@@ -736,6 +944,7 @@ class Proxy:
                        'virtual_assignments': [], 'dummy_folder': 'smart',
                        'unclassified_mode': 'show',
                        'unclassified_sort': 'asc',
+                       'unclassified_collapsed': False,
                        'root_order': [], 'show_music_library': True,
                        'show_video_library': True,
                        'music_library_mode': 'head',
@@ -797,6 +1006,54 @@ class Proxy:
                 for key in self.config:
                     if key in data:
                         self.config[key] = data[key]
+                # prototype-hierarchy5 migration: a config
+                # still on the old default levels follows
+                # the new default; any user rearrangement
+                # is left untouched.
+                if self.config.get('hierarchy_levels') == [
+                        'decade', 'artist', 'album']:
+                    self.config['hierarchy_levels'] = [
+                        'decade', 'albumartist', 'album']
+                    try:
+                        self._save_config(record=False)
+                    except Exception:
+                        pass
+                    log('settings: hierarchy levels migrated '
+                        'to decade/albumartist/album')
+                if self.config.get('hierarchy_folders') is None:
+                    # prototype-hierarchy7 migration: the
+                    # legacy single hierarchy becomes the
+                    # first folder (id 'main'), keeping its
+                    # enabled flag, levels, custom name,
+                    # icon and fallbacks.  An empty custom
+                    # name displays as '年代別' (new
+                    # default); a customised name is kept.
+                    self.config['hierarchy_folders'] = [{
+                        'id': 'main',
+                        'name': str(self.config.get(
+                            'hierarchy_name') or '')[:128],
+                        'enabled': bool(self.config.get(
+                            'hierarchy_enabled', True)),
+                        'levels': list(self.config.get(
+                            'hierarchy_levels') or
+                            ['decade', 'albumartist',
+                             'album']),
+                        'icon_file': str(self.config.get(
+                            'hierarchy_icon_file') or ''),
+                        'dateadded_fallback': bool(
+                            self.config.get(
+                                'hierarchy_year_'
+                                'dateadded_fallback', False)),
+                        'path_fallback': bool(
+                            self.config.get(
+                                'hierarchy_year_'
+                                'path_fallback', False))}]
+                    try:
+                        self._save_config(record=False)
+                    except Exception:
+                        pass
+                    log('settings: hierarchy config migrated '
+                        'to hierarchy_folders (main)')
             log(f'settings loaded from {self.config_path}: '
                 f"{len(self.root_entries())} root entries")
         except FileNotFoundError:
@@ -853,7 +1110,7 @@ class Proxy:
         'kodi_jsonrpc_username', 'kodi_jsonrpc_port',
         'registered_addons', 'ipv6_enabled',
         'filter_didl_mode', 'gzip_didl_mode',
-        'search_enabled')
+        'search_enabled', 'hierarchy_folders')
     ITEM_DEFAULTS = {
         'pinned_pages': 20, 'auto_max': 32, 'auto_pages': 20}
 
@@ -1472,6 +1729,34 @@ class Proxy:
             'シャットダウンを実行できませんでした（権限不足の'
             '可能性があります）: ' + ' / '.join(errors))
 
+    def _invalidate_playlist_caches(self, reason):
+        """Drop every cache that can hide a playlist change.
+
+        A saved/deleted/restored .xsp changes the dummy
+        folder listing, each playlist's contents, the
+        catalog, root-menu expand children, known totals
+        and hierarchy playlist scopes.  The Browse cache
+        TTL is long (86400 s in production), so without
+        this a new playlist stays unresolved (seen as
+        47/48 resolved) and opens empty through the proxy
+        while Kodi itself shows it.
+        """
+        self.catalog_cache = (0.0, None)
+        self.expand_cache.clear()
+        removed = self.cache.purge_playlists()
+        totals = [key for key in self.known_totals
+                  if object_kind(str(key[0])) == 'playlists']
+        for key in totals:
+            del self.known_totals[key]
+        for attr in ('_hierarchy_cache',
+                     '_hierarchy_scope_cache'):
+            cache = getattr(self, attr, None)
+            if cache is not None:
+                cache.clear()
+        log(f'settings: playlist caches cleared ({reason}) '
+            f'browse={removed} totals={len(totals)}')
+        self._announce()
+
     def playlist_files(self):
         base = self.playlist_base()
         files = []
@@ -1512,7 +1797,6 @@ class Proxy:
         return result
 
     def delete_playlist_file(self, relative):
-        self.catalog_cache = (0.0, None)
         base = self.playlist_base()
         path = os.path.realpath(os.path.join(base, relative))
         if (not path.startswith(base + os.sep)
@@ -1522,6 +1806,7 @@ class Proxy:
         os.remove(path)
         log(f'settings: deleted playlist file '
             f'{os.path.relpath(path, base)}')
+        self._invalidate_playlist_caches('deleted')
         return {'deleted': os.path.relpath(path, base)}
 
     def playlist_backup_zip(self):
@@ -1534,7 +1819,6 @@ class Proxy:
         return buffer.getvalue()
 
     def restore_playlist_zip(self, data):
-        self.catalog_cache = (0.0, None)
         if len(data) > 100 * 1024 * 1024:
             raise ValueError('zip too large')
         base = self.playlist_base()
@@ -1560,10 +1844,10 @@ class Proxy:
                 os.replace(tmp, dest)
                 restored.append(os.path.relpath(dest, base))
         log(f'settings: restored {len(restored)} playlist files')
+        self._invalidate_playlist_caches('restored')
         return {'restored': restored}
 
     def restore_playlist_files(self, data):
-        self.catalog_cache = (0.0, None)
         subfolder = str(data.get('subfolder') or 'smart').strip().strip('/')
         parts = [part for part in subfolder.split('/') if part]
         if any(part in ('.', '..') for part in parts):
@@ -1590,10 +1874,10 @@ class Proxy:
             restored.append(os.path.relpath(dest, base))
         log(f'settings: restored {len(restored)} playlist files '
             f'by drag-and-drop')
+        self._invalidate_playlist_caches('restored')
         return {'restored': restored}
 
     def save_playlist(self, data):
-        self.catalog_cache = (0.0, None)
         name = str(data.get('name') or '').strip()
         if (not name or name in ('.', '..') or '/' in name
                 or '\\' in name or '\x00' in name):
@@ -1637,6 +1921,7 @@ class Proxy:
             os.replace(tmp, path)
         log(f'settings: saved playlist files '
             f'{[os.path.basename(path) for path, _ in targets]}')
+        self._invalidate_playlist_caches('saved')
         return {'saved': [os.path.basename(path) for path, _ in targets]}
 
     def update_config(self, data):
@@ -1730,6 +2015,1266 @@ class Proxy:
         log(f"settings: search enabled={bool(enabled)}")
         return {'search_enabled': bool(enabled)}
 
+    # ------------------------------------------- tag hierarchy (prototype)
+
+    HIERARCHY_FIELDS = ('origdecade', 'decade', 'origyear', 'year',
+                        'artist', 'albumartist',
+                        'genre', 'composer', 'conductor', 'album')
+    HIERARCHY_LABELS = {'origdecade': 'オリジナル年代',
+                        'decade': '年代',
+                        'origyear': 'オリジナル年', 'year': '年',
+                        'artist': 'アーティスト',
+                        'albumartist': 'アルバムアーティスト',
+                        'genre': 'ジャンル', 'composer': '作曲者',
+                        'conductor': '指揮者', 'album': 'アルバム'}
+
+    def _clean_hierarchy_levels(self, levels):
+        cleaned = []
+        for field in levels or []:
+            if field in self.HIERARCHY_FIELDS \
+                    and field not in cleaned:
+                cleaned.append(field)
+        return cleaned[:6] or ['decade', 'albumartist',
+                               'album']
+
+    def _legacy_hierarchy_folder(self):
+        return {
+            'id': 'main',
+            'name': str(self.config.get('hierarchy_name')
+                        or '')[:128],
+            'enabled': bool(self.config.get(
+                'hierarchy_enabled', True)),
+            'levels': self._clean_hierarchy_levels(
+                self.config.get('hierarchy_levels')),
+            'icon_file': str(self.config.get(
+                'hierarchy_icon_file') or ''),
+            'dateadded_fallback': bool(self.config.get(
+                'hierarchy_year_dateadded_fallback', False)),
+            'path_fallback': bool(self.config.get(
+                'hierarchy_year_path_fallback', False)),
+            'playlist_path': ''}
+
+    @staticmethod
+    def _clean_playlist_path(value):
+        path = str(value or '').strip().replace('\\', '/')
+        if not path.lower().endswith('.xsp') \
+                or path.startswith('/') or '..' in path.split('/'):
+            return ''
+        return path[:512]
+
+    def hierarchy_folders(self):
+        raw = self.config.get('hierarchy_folders')
+        if raw is None:
+            raw = [self._legacy_hierarchy_folder()]
+        folders = []
+        seen = set()
+        for i, item in enumerate(raw if isinstance(
+                raw, list) else []):
+            if not isinstance(item, dict):
+                continue
+            fid = str(item.get('id') or '')
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', fid) \
+                    or fid in seen:
+                fid = 'main' if i == 0 and 'main' not in seen \
+                    else f'folder{i + 1}'
+                while fid in seen:
+                    fid += 'x'
+            seen.add(fid)
+            icon = str(item.get('icon_file') or '')
+            if not re.fullmatch(
+                    r'[A-Za-z0-9_-]+\.(png|jpg)', icon):
+                icon = ''
+            folders.append({
+                'playlist_path': self._clean_playlist_path(
+                    item.get('playlist_path')),
+                'id': fid,
+                'name': str(item.get('name') or '')
+                        .strip()[:128],
+                'enabled': bool(item.get('enabled', True)),
+                'levels': self._clean_hierarchy_levels(
+                    item.get('levels')),
+                'icon_file': icon,
+                'dateadded_fallback': bool(item.get(
+                    'dateadded_fallback', False)),
+                'path_fallback': bool(item.get(
+                    'path_fallback', False))})
+        return folders
+
+    def hierarchy_folder(self, folder_id=None):
+        folders = self.hierarchy_folders()
+        if folder_id:
+            for folder in folders:
+                if folder['id'] == folder_id:
+                    return folder
+            return None
+        for folder in folders:
+            if folder['id'] == 'main':
+                return folder
+        return folders[0] if folders else None
+
+    def hierarchy_enabled(self, folder=None):
+        if folder is not None:
+            return bool(folder.get('enabled', True))
+        return any(f['enabled']
+                   for f in self.hierarchy_folders())
+
+    def hierarchy_year_fallbacks(self, folder=None):
+        if folder is None:
+            folder = self.hierarchy_folder()
+        if folder is None:
+            return (False, False)
+        return (bool(folder.get('dateadded_fallback')),
+                bool(folder.get('path_fallback')))
+
+    def hierarchy_levels(self, folder=None):
+        if folder is None:
+            folder = self.hierarchy_folder()
+        if folder is None:
+            return ['decade', 'albumartist', 'album']
+        return self._clean_hierarchy_levels(
+            folder.get('levels'))
+
+    def _sync_legacy_hierarchy(self, folders):
+        # Keep the legacy single-folder keys mirroring
+        # the first folder, so downgrading to
+        # prototype6 keeps that folder's settings.
+        first = folders[0] if folders else None
+        self.config['hierarchy_enabled'] = bool(
+            first and first['enabled'])
+        if first:
+            self.config['hierarchy_levels'] = list(
+                first['levels'])
+            self.config['hierarchy_name'] = first['name']
+            self.config['hierarchy_icon_file'] = \
+                first['icon_file']
+            self.config['hierarchy_year_'
+                        'dateadded_fallback'] = \
+                first['dateadded_fallback']
+            self.config['hierarchy_year_path_fallback'] = \
+                first['path_fallback']
+
+    def save_hierarchy_folders(self, folders):
+        if not isinstance(folders, list):
+            raise ValueError('階層フォルダの一覧が必要です')
+        with self.config_lock:
+            existing = {f['id']: f
+                        for f in self.hierarchy_folders()}
+            cleaned = []
+            seen = set()
+            for item in folders[:32]:
+                if not isinstance(item, dict):
+                    continue
+                fid = str(item.get('id') or '')
+                if not re.fullmatch(
+                        r'[A-Za-z0-9_-]{1,64}', fid) \
+                        or fid in seen:
+                    fid = 'f' + uuid.uuid4().hex[:8]
+                seen.add(fid)
+                levels = []
+                for field in item.get('levels') or []:
+                    if field in self.HIERARCHY_FIELDS \
+                            and field not in levels:
+                        levels.append(field)
+                if not levels:
+                    raise ValueError(
+                        '階層の段を1つ以上選んでください')
+                icon = str(item.get('icon_file') or '')
+                if not icon and fid in existing:
+                    icon = existing[fid]['icon_file']
+                if not re.fullmatch(
+                        r'[A-Za-z0-9_-]+\.(png|jpg)', icon):
+                    icon = ''
+                cleaned.append({
+                    'playlist_path':
+                        self._clean_playlist_path(
+                            item.get('playlist_path')),
+                    'id': fid,
+                    'name': str(item.get('name') or '')
+                            .strip()[:128],
+                    'enabled': bool(
+                        item.get('enabled', True)),
+                    'levels': levels[:6],
+                    'icon_file': icon,
+                    'dateadded_fallback': bool(item.get(
+                        'dateadded_fallback', False)),
+                    'path_fallback': bool(item.get(
+                        'path_fallback', False))})
+            # A duplicated folder shares the icon file;
+            # copy it so deleting one icon cannot break
+            # the other folder.
+            icon_dir = os.path.join(
+                os.path.dirname(self.config_path),
+                'hierarchy-icons')
+            used_icons = set()
+            for folder in cleaned:
+                icon = folder['icon_file']
+                if icon and icon in used_icons:
+                    ext = icon.rsplit('.', 1)[1]
+                    new_name = (f"hierarchy-{folder['id']}"
+                                f'.{ext}')
+                    try:
+                        shutil.copyfile(
+                            os.path.join(icon_dir, icon),
+                            os.path.join(icon_dir, new_name))
+                        folder['icon_file'] = new_name
+                    except OSError:
+                        folder['icon_file'] = ''
+                if folder['icon_file']:
+                    used_icons.add(folder['icon_file'])
+            # Remove icon files of deleted folders.
+            kept = {f['icon_file'] for f in cleaned}
+            for fid, old in existing.items():
+                if fid not in seen and old['icon_file'] \
+                        and old['icon_file'] not in kept:
+                    try:
+                        os.remove(os.path.join(
+                            icon_dir, old['icon_file']))
+                    except OSError:
+                        pass
+            self.config['hierarchy_folders'] = cleaned
+            self._sync_legacy_hierarchy(cleaned)
+            self._save_config()
+            if hasattr(self, '_hierarchy_cache'):
+                self._hierarchy_cache.clear()
+            if hasattr(self, '_hierarchy_scope_cache'):
+                self._hierarchy_scope_cache.clear()
+        log(f'settings: hierarchy folders saved '
+            f'count={len(cleaned)}')
+        return {'hierarchy_folders': [
+            self._hierarchy_folder_public(f)
+            for f in cleaned]}
+
+    def _hierarchy_folder_public(self, folder):
+        return {
+            'id': folder['id'],
+            'name': folder['name'],
+            'display_name': self.hierarchy_display_name(
+                folder),
+            'enabled': folder['enabled'],
+            'levels': list(folder['levels']),
+            'dateadded_fallback':
+                folder['dateadded_fallback'],
+            'path_fallback': folder['path_fallback'],
+            'playlist_path': folder.get('playlist_path')
+                             or '',
+            'icon': bool(self.hierarchy_icon_path(folder))}
+
+    def save_hierarchy(self, enabled, levels,
+                       dateadded_fallback=False,
+                       path_fallback=False):
+        # Legacy single-folder endpoint: updates the
+        # first (main) folder.
+        folders = self.hierarchy_folders()
+        if not folders:
+            folders = [self._legacy_hierarchy_folder()]
+        cleaned = []
+        for field in levels or []:
+            if field in self.HIERARCHY_FIELDS \
+                    and field not in cleaned:
+                cleaned.append(field)
+        if not cleaned:
+            raise ValueError('階層の段を1つ以上選んでください')
+        folders[0].update({
+            'enabled': bool(enabled),
+            'levels': cleaned[:6],
+            'dateadded_fallback': bool(dateadded_fallback),
+            'path_fallback': bool(path_fallback)})
+        self.save_hierarchy_folders(folders)
+        return {'hierarchy_enabled': bool(enabled),
+                'hierarchy_levels': cleaned[:6],
+                'hierarchy_year_dateadded_fallback':
+                    bool(dateadded_fallback),
+                'hierarchy_year_path_fallback':
+                    bool(path_fallback)}
+
+    @staticmethod
+    def _hierarchy_object_id(path, folder_id='main'):
+        if not path:
+            return f'proxy:hier:{folder_id}:'
+        raw = json.dumps(path, ensure_ascii=False).encode('utf-8')
+        return (f'proxy:hier:{folder_id}:'
+                + base64.urlsafe_b64encode(raw)
+                .decode('ascii').rstrip('='))
+
+    def _hierarchy_parse(self, object_id):
+        """Return (folder_id, path).
+
+        New form: proxy:hier:<folder>:<token> (token
+        empty at the folder root).  Legacy form from
+        prototype1-6: proxy:hier: and
+        proxy:hier:<token>, resolving to the migrated
+        first folder ('main'), so saved queues and
+        bookmarks keep working.
+        """
+        rest = object_id[len('proxy:hier:'):]
+        if ':' in rest:
+            folder_id, token = rest.split(':', 1)
+        elif not rest:
+            folder_id, token = 'main', ''
+        elif self.hierarchy_folder(rest) is not None:
+            folder_id, token = rest, ''
+        else:
+            folder_id, token = 'main', rest
+        if not token:
+            return folder_id, []
+        token += '=' * (-len(token) % 4)
+        try:
+            path = json.loads(base64.urlsafe_b64decode(
+                token.encode('ascii')).decode('utf-8'))
+        except Exception:
+            return folder_id, []
+        return folder_id, [[str(f), str(v)] for f, v in path
+                           if f in Proxy.HIERARCHY_FIELDS]
+
+    def _hierarchy_title(self, field, value):
+        if value == '':
+            return '不明'
+        if field in ('decade', 'origdecade', 'year', 'origyear'):
+            # Fallback years carry a source suffix in the
+            # value ('a' = dateAdded, 'p' = path) so the
+            # folder name shows it is not a release year.
+            suffix = ''
+            if value[-1:] == 'a':
+                value, suffix = value[:-1], '（追加日）'
+            elif value[-1:] == 'p':
+                value, suffix = value[:-1], '（パス）'
+            unit = '年代' if field.endswith('decade') else '年'
+            return f'{value}{unit}{suffix}'
+        return value
+
+    @staticmethod
+    def _genre_link_table(tables):
+        """Genre link table name for this DB schema.
+
+        Current Kodi (MyMusic83) uses song_genre; older
+        schemas / earlier prototypes assumed genre_song.
+        Prefer the current name, accept the old one.
+        """
+        if 'genre' not in tables:
+            return None
+        for name in ('song_genre', 'genre_song'):
+            if name in tables:
+                return name
+        return None
+
+    def _hierarchy_exprs(self, conn, tables, folder=None):
+        """field -> (value expression, title expression or None).
+
+        Values are text; '' means unknown.  Schema differences are
+        absorbed here: missing tables/columns yield '' (不明).
+        """
+        song_cols = {r[1] for r in conn.execute(
+            'PRAGMA table_info(song)')}
+        album_cols = {r[1] for r in conn.execute(
+            'PRAGMA table_info(album)')}
+        path_cols = {r[1] for r in conn.execute(
+            'PRAGMA table_info(path)')} \
+            if 'path' in tables else set()
+        # MyMusic82+ (Kodi 19+) dropped iYear; the year now
+        # lives in strReleaseDate / strOrigReleaseDate as
+        # ISO text (YYYY, YYYY-MM or YYYY-MM-DD).
+        # decade/year priority: original-release date
+        # (song, then album), release date (song, album),
+        # legacy iYear, then the optional fallbacks.
+        # origdecade/origyear use original dates only, so
+        # they can sit above decade/year to separate
+        # originals first and let the rest fall through.
+        # Year values are text; fallback sources append a
+        # suffix ('a' dateAdded, 'p' path) for labelling.
+        def date_year(alias, col, suffix=''):
+            return (f"(CASE WHEN {alias}.{col} GLOB "
+                    "'[0-9][0-9][0-9][0-9]*' AND "
+                    f"CAST(substr({alias}.{col}, 1, 4) "
+                    "AS INTEGER) > 0 THEN "
+                    f"substr({alias}.{col}, 1, 4) || '{suffix}' "
+                    "ELSE '' END)")
+        def coalesce_year(candidates):
+            if not candidates:
+                return "''"
+            return 'COALESCE(' + ', '.join(
+                f"NULLIF({c}, '')" for c in candidates) + ", '')"
+        # Album-unit grouping: song-side values come from
+        # the album's first track (alias ft, joined in
+        # hierarchy_body), so every song of an album lands
+        # in the same folder.  Album-table values stay as
+        # candidates after the first track's.
+        orig_candidates = []
+        for alias, cols in (('ft', song_cols), ('al', album_cols)):
+            if 'strOrigReleaseDate' in cols:
+                orig_candidates.append(
+                    date_year(alias, 'strOrigReleaseDate'))
+        year_candidates = list(orig_candidates)
+        for alias, cols in (('ft', song_cols), ('al', album_cols)):
+            if 'strReleaseDate' in cols:
+                year_candidates.append(
+                    date_year(alias, 'strReleaseDate'))
+        for alias, cols in (('ft', song_cols), ('al', album_cols)):
+            if 'iYear' in cols:
+                year_candidates.append(
+                    f"(CASE WHEN COALESCE({alias}.iYear, 0) > 0 "
+                    f"THEN CAST({alias}.iYear AS TEXT) "
+                    "ELSE '' END)")
+        dateadded_on, path_on = \
+            self.hierarchy_year_fallbacks(folder)
+        # Path candidates: bracketed dates in folder
+        # names ([YYYY-MM-DD] etc.) are a deliberate
+        # filing convention, so they rank above the
+        # dateAdded fallback; a bare year-looking number
+        # ranks below it.  (Before prototype9 both path
+        # forms sat below dateAdded, so with both
+        # fallbacks on the path year was almost never
+        # reached.)  Paths may be URL-encoded
+        # (smb://, %5B...%5D), so decode first.
+        def _path_text(text):
+            text = text or ''
+            for _ in range(3):
+                decoded = urllib.parse.unquote(text)
+                if decoded == text:
+                    break
+                text = decoded
+            return text
+        def path_bracket_year(text):
+            text = _path_text(text)
+            for pattern in (
+                    r'\[(19\d\d|20[0-3]\d)-'
+                    r'(?:0[1-9]|1[0-2])-'
+                    r'(?:0[1-9]|[12]\d|3[01])\]',
+                    r'\[(19\d\d|20[0-3]\d)-'
+                    r'(?:0[1-9]|1[0-2])\]',
+                    r'\[(19\d\d|20[0-3]\d)\]'):
+                match = re.search(pattern, text)
+                if match:
+                    return match.group(1) + 'p'
+            return ''
+        def path_bare_year(text):
+            match = re.search(
+                r'(?<!\d)(?:19\d\d|20[0-3]\d)(?!\d)',
+                _path_text(text))
+            return match.group(0) + 'p' if match else ''
+        path_parts = []
+        if 'strPath' in path_cols:
+            path_parts.append("COALESCE(fp.strPath, '')")
+        if 'strFileName' in song_cols:
+            path_parts.append("COALESCE(ft.strFileName, '')")
+        path_arg = (" || '/' || ".join(path_parts)
+                    if path_parts else None)
+        if path_on and path_arg:
+            conn.create_function(
+                'hierarchy_path_bracket_year', 1,
+                path_bracket_year)
+            year_candidates.append(
+                f'hierarchy_path_bracket_year({path_arg})')
+        if dateadded_on:
+            # dateAdded is when the file entered the
+            # library, not a release year: only when
+            # enabled, labelled.
+            for alias, cols in (('ft', song_cols),
+                                ('al', album_cols),
+                                ('fp', path_cols)):
+                if 'dateAdded' in cols:
+                    year_candidates.append(
+                        date_year(alias, 'dateAdded', 'a'))
+        if path_on and path_arg:
+            # A bare year-looking number in the
+            # folder/file name.  Can misfire (remaster
+            # years, titles), so lowest priority.
+            conn.create_function(
+                'hierarchy_path_year', 1, path_bare_year)
+            year_candidates.append(
+                f'hierarchy_path_year({path_arg})')
+        year = coalesce_year(year_candidates)
+        orig_year = coalesce_year(orig_candidates)
+        def decade_of(year_expr):
+            return (f"(CASE WHEN {year_expr} <> '' THEN "
+                    f"substr({year_expr}, 1, 3) || '0' || "
+                    f"substr({year_expr}, 5) ELSE '' END)")
+        exprs = {
+            'decade': decade_of(year),
+            'year': year,
+            'origdecade': decade_of(orig_year),
+            'origyear': orig_year,
+            'album': "COALESCE(CAST(s.idAlbum AS TEXT), '')",
+        }
+        def artist_like(table, join_on, role_name=None):
+            if table not in tables or 'artist' not in tables:
+                return "''"
+            cols = {r[1] for r in conn.execute(
+                f'PRAGMA table_info({table})')}
+            role_cond = ''
+            if role_name:
+                if 'idRole' not in cols or 'role' not in tables:
+                    return "''"
+                role_cond = (
+                    ' AND EXISTS (SELECT 1 FROM role ro '
+                    'WHERE ro.idRole=x.idRole AND '
+                    f"ro.strRole LIKE '{role_name}%')")
+            return ("(SELECT COALESCE(MIN(ar.strArtist), '') "
+                    f'FROM {table} x JOIN artist ar '
+                    'ON ar.idArtist=x.idArtist '
+                    f'WHERE {join_on}{role_cond})')
+        # Artist/composer/conductor/genre also follow the
+        # first track, so an album is not split across
+        # folders by per-song tags.  The per-song artist
+        # is kept separately for the song listing display.
+        exprs['artist'] = artist_like(
+            'song_artist', 'x.idSong=ft.idSong')
+        exprs['_artist_per_song'] = artist_like(
+            'song_artist', 'x.idSong=s.idSong')
+        exprs['composer'] = artist_like(
+            'song_artist', 'x.idSong=ft.idSong', 'Composer')
+        exprs['conductor'] = artist_like(
+            'song_artist', 'x.idSong=ft.idSong', 'Conductor')
+        exprs['albumartist'] = artist_like(
+            'album_artist', 'x.idAlbum=s.idAlbum')
+        genre_table = self._genre_link_table(tables)
+        if genre_table:
+            genre_cols = {r[1] for r in conn.execute(
+                f'PRAGMA table_info({genre_table})')}
+            if 'iOrder' in genre_cols:
+                # Representative genre = first by iOrder
+                # (tag order), name as tie-break.  A song
+                # with several genres still appears under
+                # one folder only (existing trade-off).
+                exprs['genre'] = (
+                    "(SELECT COALESCE((SELECT g.strGenre "
+                    f'FROM {genre_table} x JOIN genre g '
+                    'ON g.idGenre=x.idGenre '
+                    'WHERE x.idSong=ft.idSong '
+                    'ORDER BY CASE WHEN x.iOrder IS NULL '
+                    'THEN 1 ELSE 0 END, x.iOrder, '
+                    "g.strGenre LIMIT 1), ''))")
+            else:
+                exprs['genre'] = (
+                    "(SELECT COALESCE(MIN(g.strGenre), '') "
+                    f'FROM {genre_table} x JOIN genre g '
+                    'ON g.idGenre=x.idGenre '
+                    'WHERE x.idSong=ft.idSong)')
+        else:
+            exprs['genre'] = "''"
+        return exprs
+
+    def _hierarchy_album_title(self, id_album):
+        db_path = self._music_db_path()
+        if db_path is None:
+            return ''
+        uri = 'file:' + urllib.parse.quote(db_path) + '?mode=ro'
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=5)
+            try:
+                row = conn.execute(
+                    'SELECT strAlbum FROM album '
+                    'WHERE idAlbum=?', (id_album,)).fetchone()
+                return row[0] if row and row[0] else ''
+            finally:
+                conn.close()
+        except Exception:
+            return ''
+
+    def _hierarchy_art_url(self, host, kind, ident):
+        try:
+            ident = int(ident)
+        except (TypeError, ValueError):
+            return ''
+        if ident <= 0 or kind not in ('album', 'artist', 'song'):
+            return ''
+        if not host or not re.fullmatch(
+                r'[A-Za-z0-9.\-:\[\]]+', host):
+            host = f'{self.advertise_ip}:{self.args.port}'
+        return f'http://{host}/hier-art/{kind}/{ident}.jpg'
+
+    def _hierarchy_art_source(self, kind, ident):
+        """Art URL/path from the MyMusic art table, or ''."""
+        db_path = self._music_db_path()
+        if db_path is None:
+            return ''
+        uri = 'file:' + urllib.parse.quote(db_path) + '?mode=ro'
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=5)
+            try:
+                tables = {r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type='table'")}
+                if 'art' not in tables:
+                    return ''
+                def lookup(media_type, media_id):
+                    rows = conn.execute(
+                        'SELECT type, url FROM art '
+                        'WHERE media_type=? AND media_id=? '
+                        "AND url IS NOT NULL AND url <> ''",
+                        (media_type, media_id)).fetchall()
+                    rank = {'thumb': 0, 'poster': 1,
+                            'fanart': 3}
+                    rows.sort(key=lambda r: rank.get(
+                        (r[0] or '').lower(), 2))
+                    return rows[0][1] if rows else ''
+                url = lookup(kind, ident)
+                if url:
+                    return url
+                # Fallbacks: album -> a song thumb of the
+                # album; artist -> an album thumb of theirs.
+                if kind == 'album' and 'song' in tables:
+                    row = conn.execute(
+                        'SELECT idSong FROM song '
+                        'WHERE idAlbum=? LIMIT 1',
+                        (ident,)).fetchone()
+                    if row:
+                        return lookup('song', row[0])
+                if kind == 'artist':
+                    for table, join in (
+                            ('album_artist',
+                             'x.idAlbum=a.idAlbum'),
+                            ('song_artist',
+                             'x.idSong=sg.idSong')):
+                        if table not in tables:
+                            continue
+                        if table == 'album_artist':
+                            sql = ('SELECT a.idAlbum FROM album a '
+                                   'JOIN album_artist x '
+                                   'ON x.idAlbum=a.idAlbum '
+                                   'WHERE x.idArtist=? LIMIT 1')
+                        else:
+                            if 'song' not in tables:
+                                continue
+                            sql = ('SELECT sg.idAlbum FROM song sg '
+                                   'JOIN song_artist x '
+                                   'ON x.idSong=sg.idSong '
+                                   'WHERE x.idArtist=? '
+                                   'AND sg.idAlbum IS NOT NULL '
+                                   'LIMIT 1')
+                        row = conn.execute(sql, (ident,)).fetchone()
+                        if row and row[0]:
+                            url = lookup('album', row[0])
+                            if url:
+                                return url
+                return ''
+            finally:
+                conn.close()
+        except Exception:
+            return ''
+
+    def hierarchy_art(self, kind, ident):
+        """(data, content_type) for /hier-art/, or None.
+
+        The art table URL is usually image://... which only
+        Kodi can resolve, so fetch it through Kodi's web
+        /image/ route (same pattern as addon_icon) with the
+        configured auth headers; fidata then only ever
+        talks to this proxy.  Plain local paths and http(s)
+        URLs from the art table are served directly.
+        """
+        cache = getattr(self, '_hier_art_cache', None)
+        if cache is None:
+            cache = self._hier_art_cache = {}
+        key = (kind, ident)
+        hit = cache.get(key)
+        if hit and time.time() - hit[0] < (
+                3600 if hit[1] else 60):
+            return hit[1]
+        result = None
+        source = self._hierarchy_art_source(kind, ident)
+        if source:
+            try:
+                if source.startswith(('image://', 'special://')):
+                    url = (self.kodi_base_url() + '/image/'
+                           + urllib.parse.quote(source, safe=''))
+                    request = urllib.request.Request(
+                        url, headers=self.kodi_auth_headers())
+                    with urllib.request.urlopen(
+                            request, timeout=15) as resp:
+                        data = resp.read(5 * 1024 * 1024 + 1)
+                        ctype = resp.headers.get_content_type()
+                    if data and len(data) <= 5 * 1024 * 1024:
+                        result = (data, ctype)
+                elif source.startswith(('http://', 'https://')):
+                    request = urllib.request.Request(
+                        source,
+                        headers={'User-Agent': SERVER_ID})
+                    with urllib.request.urlopen(
+                            request, timeout=15) as resp:
+                        data = resp.read(5 * 1024 * 1024 + 1)
+                        ctype = resp.headers.get_content_type()
+                    if data and len(data) <= 5 * 1024 * 1024:
+                        result = (data, ctype)
+                else:
+                    path = source
+                    if path.startswith('file://'):
+                        path = urllib.request.url2pathname(
+                            urllib.parse.urlparse(path).path)
+                    if os.path.isfile(path) and \
+                            os.path.getsize(path) <= \
+                            5 * 1024 * 1024:
+                        with open(path, 'rb') as fh:
+                            data = fh.read()
+                        ext = os.path.splitext(path)[1].lower()
+                        ctype = {'.png': 'image/png',
+                                 '.gif': 'image/gif',
+                                 '.webp': 'image/webp'}.get(
+                                     ext, 'image/jpeg')
+                        if data:
+                            result = (data, ctype)
+            except Exception as exc:
+                log(f'hier-art {kind}/{ident} failed: {exc}')
+                result = None
+        if len(cache) > 256:
+            cache.clear()
+        cache[key] = (time.time(), result)
+        return result
+
+
+    # Each hierarchy folder (root menu) can carry a
+    # custom display name and icon.  Empty name means
+    # '年代別' for the migrated first folder ('main')
+    # and '階層フォルダ' for the others; no icon means
+    # the previous art.  Icons live beside the config
+    # in hierarchy-icons/, like vfolder-icons/.
+    # Prototype5's per-first-level-folder settings
+    # (hierarchy_root_custom and hier-* files) are
+    # ignored and left harmless.
+
+    def hierarchy_display_name(self, folder=None):
+        if folder is None:
+            folder = self.hierarchy_folder()
+        if folder is None:
+            return '年代別'
+        name = str(folder.get('name') or '').strip()[:128]
+        if name:
+            return name
+        return ('年代別' if folder.get('id') == 'main'
+                else '階層フォルダ')
+
+    def save_hierarchy_name(self, name, folder_id=None):
+        folders = self.hierarchy_folders()
+        target = None
+        for folder in folders:
+            if folder_id is None or \
+                    folder['id'] == folder_id:
+                target = folder
+                break
+        if target is None:
+            raise ValueError('階層フォルダが見つかりません')
+        target['name'] = str(name or '').strip()[:128]
+        self.save_hierarchy_folders(folders)
+        log('settings: hierarchy folder name updated')
+        return {'ok': True,
+                'hierarchy_name': target['name'],
+                'display_name': self.hierarchy_display_name(
+                    target)}
+
+    def hierarchy_icon_path(self, folder=None):
+        if folder is None:
+            folder = self.hierarchy_folder()
+        if folder is None:
+            return None
+        name = str(folder.get('icon_file') or '')
+        if not re.fullmatch(r'[A-Za-z0-9_-]+\.(png|jpg)',
+                            name):
+            return None
+        path = os.path.join(os.path.dirname(self.config_path),
+                            'hierarchy-icons', name)
+        return path if os.path.exists(path) else None
+
+    def _hierarchy_folder_art(self, host, folder=None):
+        if folder is None:
+            folder = self.hierarchy_folder()
+        icon_path = self.hierarchy_icon_path(folder)
+        if icon_path and folder is not None:
+            version = self._icon_version(icon_path)
+            suffix = f'&v={version}' if version else ''
+            base = host or f'{self.advertise_ip}:{self.args.port}'
+            return (f'http://{base}/settings/api/'
+                    f'hierarchy-folders/icon'
+                    f"?id={folder['id']}{suffix}")
+        return self._entry_art({}, host)
+
+    def set_hierarchy_icon(self, data, folder_id=None):
+        dims = image_dimensions(data)
+        if not dims:
+            raise ValueError('PNG or JPEG image required')
+        ext = 'png' if dims[0] == 'image/png' else 'jpg'
+        folders = self.hierarchy_folders()
+        target = None
+        for folder in folders:
+            if folder_id is None or \
+                    folder['id'] == folder_id:
+                target = folder
+                break
+        if target is None:
+            raise ValueError(
+                '階層フォルダを先に保存してください')
+        with self.config_lock:
+            icon_dir = os.path.join(
+                os.path.dirname(self.config_path),
+                'hierarchy-icons')
+            os.makedirs(icon_dir, exist_ok=True)
+            old_name = target.get('icon_file') or ''
+            name = f"hierarchy-{target['id']}.{ext}"
+            with open(os.path.join(icon_dir, name), 'wb') as fh:
+                fh.write(data)
+            if old_name and old_name != name:
+                try:
+                    os.remove(os.path.join(icon_dir, old_name))
+                except OSError:
+                    pass
+            target['icon_file'] = name
+            self.config['hierarchy_folders'] = folders
+            self._sync_legacy_hierarchy(folders)
+            self._save_config()
+        log('settings: hierarchy folder icon updated')
+        return {'ok': True, 'icon_file': name}
+
+    def delete_hierarchy_icon(self, folder_id=None):
+        folders = self.hierarchy_folders()
+        target = None
+        for folder in folders:
+            if folder_id is None or \
+                    folder['id'] == folder_id:
+                target = folder
+                break
+        if target is None:
+            raise ValueError('階層フォルダが見つかりません')
+        with self.config_lock:
+            path = self.hierarchy_icon_path(target)
+            if path:
+                os.remove(path)
+            target['icon_file'] = ''
+            self.config['hierarchy_folders'] = folders
+            self._sync_legacy_hierarchy(folders)
+            self._save_config()
+        log('settings: hierarchy folder icon deleted')
+        return {'ok': True}
+
+    def hierarchy_year_diagnosis(self, folder_id=None):
+        """Count albums by where their year would come
+        from (tag / bracketed path date / dateAdded /
+        bare path year / unknown), judged per album by
+        its first track.  Counts only: no paths or file
+        names leave this method.  Fallbacks are counted
+        as if both were on, so the effect of each
+        toggle can be seen before enabling it."""
+        folder = self.hierarchy_folder(folder_id)
+        if folder is None:
+            raise ValueError('階層フォルダが見つかりません'
+                             '（保存してから確認してください）')
+        db_path = self._music_db_path()
+        if db_path is None:
+            raise ValueError('音楽DBが見つかりません')
+        uri = 'file:' + urllib.parse.quote(db_path) + '?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            def cols(table):
+                return {r[1] for r in conn.execute(
+                    f'PRAGMA table_info({table})')}
+            song_cols, album_cols, path_cols = \
+                cols('song'), cols('album'), cols('path')
+            def pick(alias, columns, name):
+                return (f"{alias}.{name}" if name in columns
+                        else "NULL")
+            rows = conn.execute(
+                'SELECT s.idSong, s.idAlbum, '
+                + pick('s', song_cols, 'iTrack') + ', '
+                + pick('s', song_cols, 'strOrigReleaseDate')
+                + ', ' + pick('al', album_cols,
+                              'strOrigReleaseDate') + ', '
+                + pick('s', song_cols, 'strReleaseDate')
+                + ', ' + pick('al', album_cols,
+                              'strReleaseDate') + ', '
+                + pick('s', song_cols, 'iYear') + ', '
+                + pick('al', album_cols, 'iYear') + ', '
+                + pick('s', song_cols, 'dateAdded') + ', '
+                + pick('al', album_cols, 'dateAdded') + ', '
+                + pick('p', path_cols, 'dateAdded') + ', '
+                + pick('p', path_cols, 'strPath') + ', '
+                + pick('s', song_cols, 'strFileName')
+                + ' FROM song s '
+                'LEFT JOIN album al ON al.idAlbum=s.idAlbum '
+                'LEFT JOIN path p ON p.idPath=s.idPath'
+            ).fetchall()
+        finally:
+            conn.close()
+        def track_key(row):
+            itrack = row[2] or 0
+            disc, track = itrack >> 16, itrack & 65535
+            return (disc or 1, track or 65535, row[0])
+        first = {}
+        for row in rows:
+            key = row[1] if row[1] and row[1] > 0 else -row[0]
+            if key not in first or \
+                    track_key(row) < track_key(first[key]):
+                first[key] = row
+        def year_of(value):
+            text = str(value or '')
+            return text[:4] if re.match(r'[0-9]{4}', text) \
+                and int(text[:4]) > 0 else ''
+        counts = {'total': 0, 'tag': 0, 'path_bracket': 0,
+                  'dateadded': 0, 'path_bare': 0,
+                  'unknown': 0}
+        for row in first.values():
+            counts['total'] += 1
+            tag = next((year_of(v) for v in row[3:9]
+                        if year_of(v)), '')
+            if tag:
+                counts['tag'] += 1
+                continue
+            text = (str(row[12] or '') + '/'
+                    + str(row[13] or ''))
+            for _ in range(3):
+                decoded = urllib.parse.unquote(text)
+                if decoded == text:
+                    break
+                text = decoded
+            bracket = re.search(
+                r'\[(?:19\d\d|20[0-3]\d)'
+                r'(?:-(?:0[1-9]|1[0-2])'
+                r'(?:-(?:0[1-9]|[12]\d|3[01]))?)?\]', text)
+            if bracket:
+                counts['path_bracket'] += 1
+            elif any(year_of(v) for v in row[9:12]):
+                counts['dateadded'] += 1
+            elif re.search(r'(?<!\d)(?:19\d\d|20[0-3]\d)'
+                           r'(?!\d)', text):
+                counts['path_bare'] += 1
+            else:
+                counts['unknown'] += 1
+        dateadded_on, path_on = \
+            self.hierarchy_year_fallbacks(folder)
+        return {'ok': True, 'counts': counts,
+                'dateadded_fallback': dateadded_on,
+                'path_fallback': path_on}
+
+    def _hierarchy_playlist_scope(self, folder, host):
+        """Album/song ids a folder is scoped to, or None.
+
+        None means no playlist selected (whole library).
+        Otherwise returns (album_ids, song_ids, signature):
+        Kodi is browsed for the playlist contents and
+        musicdb://albums/<id> / musicdb://songs/<id>
+        ObjectIDs are parsed.  A selected playlist that
+        is missing or cannot be browsed yields an empty
+        scope (empty folder), never the whole library,
+        so a vanished playlist cannot silently widen
+        the folder.  Cached 60 s, keyed also by the .xsp
+        file's mtime/size so edits take effect promptly.
+        Random/limited playlists may differ per fetch;
+        the 60 s cache keeps one browsing session
+        consistent, and the signature in the hierarchy
+        cache key drops stale pages when contents move.
+        """
+        path = self._clean_playlist_path(
+            folder.get('playlist_path'))
+        if not path:
+            return None
+        stamp = ''
+        try:
+            st = os.stat(os.path.join(
+                self.playlist_base(), path))
+            stamp = f'{int(st.st_mtime)}-{st.st_size}'
+        except OSError:
+            return (set(), set(), f'missing:{path}')
+        cache = getattr(self, '_hierarchy_scope_cache',
+                        None)
+        if cache is None:
+            cache = self._hierarchy_scope_cache = {}
+        key = (path, stamp)
+        hit = cache.get(key)
+        now = time.time()
+        if hit and now - hit[0] < 60:
+            return hit[1]
+        item = next((i for i in self.playlist_catalog()
+                     if i['path'] == path), None)
+        if item is None:
+            item = {'path': path,
+                    'name': os.path.splitext(
+                        os.path.basename(path))[0],
+                    'has_tbn': False}
+        try:
+            resolved = self._resolved_playlist_containers(
+                host, [item])
+            container = self._playlist_container(
+                item, resolved, host)
+            album_ids, song_ids = set(), set()
+            start = 0
+            while start < 50000:
+                part = self.upstream_browse(
+                    container['id'], 'BrowseDirectChildren',
+                    '*', start, 500, '')
+                root = ET.fromstring(part['result'])
+                seen = 0
+                for elem in root:
+                    if local(elem.tag) not in (
+                            'item', 'container'):
+                        continue
+                    seen += 1
+                    decoded = decode_object_id(
+                        elem.get('id') or '')
+                    match = re.match(
+                        r'musicdb://albums/(\d+)', decoded)
+                    if match:
+                        album_ids.add(int(match.group(1)))
+                        continue
+                    match = re.match(
+                        r'musicdb://songs/(\d+)', decoded)
+                    if match:
+                        song_ids.add(int(match.group(1)))
+                start += seen
+                if not seen or start >= part['total']:
+                    break
+            signature = hashlib.sha256(repr((
+                path, stamp, sorted(album_ids),
+                sorted(song_ids))).encode()).hexdigest()
+            result = (album_ids, song_ids, signature)
+            log(f'hierarchy scope albums={len(album_ids)} '
+                f'songs={len(song_ids)}')
+        except Exception as exc:
+            log(f'hierarchy scope fetch failed: {exc}')
+            if hit:
+                return hit[1]
+            result = (set(), set(), f'error:{path}:{stamp}')
+        if len(cache) > 64:
+            cache.clear()
+        cache[key] = (now, result)
+        return result
+
+    def hierarchy_body(self, object_id, start, count, host):
+
+        folder_id, path = self._hierarchy_parse(object_id)
+        folder = self.hierarchy_folder(folder_id)
+        if folder is None or not folder['enabled']:
+            return browse_response_body(
+                self._container_didl([]), 0, 0, '0')
+        levels = self.hierarchy_levels(folder)
+        depth = len(path)
+        scope = self._hierarchy_playlist_scope(folder, host)
+        cache_key = (object_id, start, count, tuple(levels),
+                     self.hierarchy_year_fallbacks(folder),
+                     scope[2] if scope else '')
+        now = time.time()
+        cached = getattr(self, '_hierarchy_cache', None)
+        if cached is None:
+            cached = self._hierarchy_cache = {}
+        hit = cached.get(cache_key)
+        if hit and now - hit[0] < 60:
+            return hit[1]
+        db_path = self._music_db_path()
+        if db_path is None:
+            return browse_response_body(
+                self._container_didl([]), 0, 0, '0')
+        uri = 'file:' + urllib.parse.quote(db_path) + '?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table'")}
+            exprs = self._hierarchy_exprs(conn, tables,
+                                          folder)
+            conds, params = [], []
+            for field, value in path:
+                conds.append(f'{exprs[field]} = ?')
+                params.append(value)
+            if scope is not None:
+                # Album-unit scope: playlist songs pull in
+                # their whole album; songs without an
+                # album are included individually.
+                album_ids = set(scope[0])
+                song_ids = set(scope[1])
+                ordered = sorted(song_ids)
+                for i in range(0, len(ordered), 500):
+                    chunk = ordered[i:i + 500]
+                    marks = ','.join('?' * len(chunk))
+                    for sid, aid in conn.execute(
+                            'SELECT idSong, idAlbum FROM song '
+                            f'WHERE idSong IN ({marks})',
+                            chunk):
+                        if aid and aid > 0:
+                            album_ids.add(aid)
+                            song_ids.discard(sid)
+                conn.execute(
+                    'CREATE TEMP TABLE hier_scope_album '
+                    '(id INTEGER PRIMARY KEY)')
+                conn.execute(
+                    'CREATE TEMP TABLE hier_scope_song '
+                    '(id INTEGER PRIMARY KEY)')
+                conn.executemany(
+                    'INSERT OR IGNORE INTO hier_scope_album '
+                    'VALUES (?)', [(a,) for a in album_ids])
+                conn.executemany(
+                    'INSERT OR IGNORE INTO hier_scope_song '
+                    'VALUES (?)', [(x,) for x in song_ids])
+                conds.append(
+                    '(s.idAlbum IN (SELECT id FROM '
+                    'hier_scope_album) OR s.idSong IN '
+                    '(SELECT id FROM hier_scope_song))')
+            where = ('WHERE ' + ' AND '.join(conds)) if conds else ''
+            # ft = the album's first track.  Kodi packs
+            # iTrack as disc<<16 | track (disc 0 = unset,
+            # treated as disc 1; track 0 = untagged, last).
+            # Songs without an album are their own first
+            # track.  Ties break by idSong.
+            song_cols_all = {r[1] for r in conn.execute(
+                'PRAGMA table_info(song)')}
+            if 'iTrack' in song_cols_all:
+                first_order = (
+                    'ORDER BY CASE WHEN (f.iTrack >> 16) = 0 '
+                    'THEN 1 ELSE (f.iTrack >> 16) END, '
+                    'CASE WHEN (f.iTrack & 65535) = 0 '
+                    'THEN 65535 ELSE (f.iTrack & 65535) END, '
+                    'f.idSong')
+            else:
+                first_order = 'ORDER BY f.idSong'
+            base = ('FROM song s JOIN path p ON p.idPath=s.idPath '
+                    'LEFT JOIN album al ON al.idAlbum=s.idAlbum '
+                    'LEFT JOIN song ft ON ft.idSong = ('
+                    'SELECT f.idSong FROM song f WHERE '
+                    '(s.idAlbum IS NOT NULL AND s.idAlbum > 0 '
+                    'AND f.idAlbum = s.idAlbum) '
+                    'OR ((s.idAlbum IS NULL OR s.idAlbum <= 0) '
+                    'AND f.idSong = s.idSong) '
+                    + first_order + ' LIMIT 1) '
+                    'LEFT JOIN path fp ON fp.idPath=ft.idPath '
+                    + where)
+            if depth < len(levels):
+                field = levels[depth]
+                expr = exprs[field]
+                title_expr = ("COALESCE(al.strAlbum, '')"
+                              if field == 'album' else expr)
+                total = conn.execute(
+                    f'SELECT COUNT(DISTINCT {expr}) ' + base,
+                    params).fetchone()[0]
+                numeric = field in ('decade', 'year',
+                                    'origdecade', 'origyear')
+                order = (f"ORDER BY ({expr} = ''), "
+                         + (f'CAST({expr} AS INTEGER)'
+                            if numeric else title_expr))
+                limit = count if count > 0 else -1
+                # Folder numbers count albums; the album
+                # container itself counts its songs (that
+                # is what opening it shows).  Songs with
+                # no album each count as one.
+                count_expr = (
+                    'COUNT(DISTINCT s.idSong)'
+                    if field == 'album' else
+                    'COUNT(DISTINCT CASE WHEN s.idAlbum > 0 '
+                    'THEN s.idAlbum ELSE -s.idSong END)')
+                rows = conn.execute(
+                    f'SELECT {expr}, {title_expr}, '
+                    + count_expr + ', '
+                    'MIN(s.idAlbum) ' + base +
+                    f' GROUP BY {expr}, {title_expr} ' + order +
+                    ' LIMIT ? OFFSET ?',
+                    params + [limit, start]).fetchall()
+                # Artist-like rows get the artist's own art
+                # when the name resolves to an artist row;
+                # everything else uses a representative
+                # album's art.  No art -> no albumArtURI
+                # (never the server icon).
+                artist_ids = {}
+                if field in ('artist', 'albumartist',
+                             'composer', 'conductor') \
+                        and 'artist' in tables:
+                    names = [str(r[0]) for r in rows
+                             if r[0]]
+                    if names:
+                        marks = ','.join('?' * len(names))
+                        try:
+                            artist_ids = {
+                                name: aid for aid, name in
+                                conn.execute(
+                                    'SELECT idArtist, strArtist '
+                                    'FROM artist WHERE strArtist '
+                                    f'IN ({marks})', names)}
+                        except Exception:
+                            artist_ids = {}
+                containers = []
+                for value, title, child_count, rep_album in rows:
+                    value = '' if value is None else str(value)
+                    label = (title if field == 'album' and title
+                             else self._hierarchy_title(field, value))
+                    if field == 'album':
+                        art = self._hierarchy_art_url(
+                            host, 'album', value)
+                    elif value in artist_ids:
+                        art = self._hierarchy_art_url(
+                            host, 'artist', artist_ids[value])
+                    else:
+                        art = self._hierarchy_art_url(
+                            host, 'album', rep_album)
+                    containers.append({
+                        'id': self._hierarchy_object_id(
+                            path + [[field, value]],
+                            folder['id']),
+                        'parent': object_id,
+                        'title': label or '不明',
+                        'child_count': child_count,
+                        'class': (
+                            'object.container.album.musicAlbum'
+                            if field == 'album' else
+                            'object.container.storageFolder'),
+                        'art': art})
+                body = browse_response_body(
+                    self._container_didl(containers),
+                    len(containers), total, '0')
+            else:
+                song_cols = {r[1] for r in conn.execute(
+                    'PRAGMA table_info(song)')}
+                artist_expr = exprs['_artist_per_song']
+                track = ', s.iTrack' if 'iTrack' in song_cols \
+                    else ', NULL'
+                duration = (', s.iDuration'
+                            if 'iDuration' in song_cols
+                            else ', NULL')
+                genre = (', s.strGenres'
+                         if 'strGenres' in song_cols
+                         else ', NULL')
+                date = (', COALESCE(NULLIF('
+                        's.strOrigReleaseDate, \'\'), '
+                        's.strReleaseDate)'
+                        if 'strReleaseDate' in song_cols
+                        and 'strOrigReleaseDate' in song_cols
+                        else ', NULL')
+                total = conn.execute(
+                    'SELECT COUNT(*) ' + base, params).fetchone()[0]
+                limit = count if count > 0 else -1
+                rows = conn.execute(
+                    'SELECT s.idSong, s.strTitle, s.strFileName, '
+                    'p.strPath, s.idAlbum, al.strAlbum, '
+                    + artist_expr + track + duration + genre
+                    + date + ' ' + base +
+                    ' ORDER BY al.strAlbum, '
+                    'CASE WHEN (s.iTrack >> 16) = 0 THEN 1 '
+                    'ELSE (s.iTrack >> 16) END, '
+                    'CASE WHEN (s.iTrack & 65535) = 0 '
+                    'THEN 65535 ELSE (s.iTrack & 65535) END, '
+                    's.strTitle '
+                    'LIMIT ? OFFSET ?'
+                    if 'iTrack' in song_cols else
+                    'SELECT s.idSong, s.strTitle, s.strFileName, '
+                    'p.strPath, s.idAlbum, al.strAlbum, '
+                    + artist_expr + track + duration + genre
+                    + date + ' ' + base +
+                    ' ORDER BY al.strAlbum, s.strTitle '
+                    'LIMIT ? OFFSET ?',
+                    params + [limit, start]).fetchall()
+                songs = [{'id_song': r[0], 'title': r[1] or '',
+                          'file_name': r[2] or '',
+                          'path': r[3] or '', 'id_album': r[4],
+                          'album': r[5] or '',
+                          'artist': r[6] or '', 'track': r[7],
+                          'duration': r[8], 'genre': r[9],
+                          'date': r[10],
+                          'art': self._hierarchy_art_url(
+                              host, 'album', r[4])}
+                         for r in rows]
+                didl = self._search_didl(songs, 'item', host)
+                body = browse_response_body(
+                    didl, len(songs), total, '0')
+        finally:
+            conn.close()
+        if len(cached) > 256:
+            cached.clear()
+        cached[cache_key] = (now, body)
+        log(f'Browse hierarchy depth={depth} start={start} '
+            f'count={count}')
+        return body
+
     def _announce(self):
         if self.ssdp is not None and self.ssdp.sock is not None:
             self.ssdp.name = self.server_name()
@@ -1761,7 +3306,8 @@ class Proxy:
         parts = ['<DIDL-Lite '
                  'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
                  'xmlns:dc="http://purl.org/dc/elements/1.1/" '
-                 'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">']
+                 'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+                 'xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">']
         for c in containers:
             count = c.get('child_count')
             count_attr = (f' childCount="{count}"'
@@ -1988,6 +3534,9 @@ class Proxy:
             if data.get('unclassified_sort') in ('asc', 'desc'):
                 self.config['unclassified_sort'] = data[
                     'unclassified_sort']
+            if 'unclassified_collapsed' in data:
+                self.config['unclassified_collapsed'] = bool(
+                    data.get('unclassified_collapsed'))
             if 'show_music_library' in data:
                 self.config['show_music_library'] = bool(
                     data.get('show_music_library'))
@@ -2014,6 +3563,9 @@ class Proxy:
                     'unclassified_mode') or 'show',
                 'unclassified_sort': self.config.get(
                     'unclassified_sort') or 'asc',
+                'unclassified_collapsed': bool(
+                    self.config.get(
+                        'unclassified_collapsed')),
                 'dummy_folder': self.config.get(
                     'dummy_folder') or 'smart'}
 
@@ -2206,17 +3758,58 @@ class Proxy:
             nodes[key] = ('entry', (i, entry))
         if folders or has_unclassified:
             nodes['unclassified'] = ('unclassified', None)
+        hier_folders = [f for f in self.hierarchy_folders()
+                        if f['enabled']]
+        for folder in hier_folders:
+            nodes[f"hierarchy:{folder['id']}"] = \
+                ('hierarchy', folder)
         library_modes = {
             'music': self.config.get('music_library_mode')
             or 'head',
             'video': self.config.get('video_library_mode')
             or 'head'}
-        order = [key for key in
-                 (self.config.get('root_order') or [])
-                 if key in nodes]
-        for key in nodes:
-            if key not in order:
+        # Legacy root_order key 'hierarchy' stands for
+        # the migrated first folder; the other hierarchy
+        # folders follow it in registration order unless
+        # root_order lists them explicitly.  Hierarchy
+        # folders with no registered position default to
+        # just below the head Music/Video Library
+        # folders (the front of the remaining order);
+        # when another hierarchy folder already has a
+        # registered position, new ones follow it.
+        # Registered positions are never overwritten.
+        raw_order = list(self.config.get('root_order')
+                         or [])
+        order = []
+        for key in raw_order:
+            if key == 'hierarchy':
+                main_key = 'hierarchy:main'
+                if main_key in nodes \
+                        and main_key not in order:
+                    order.append(main_key)
+                    for folder in hier_folders:
+                        fkey = f"hierarchy:{folder['id']}"
+                        if fkey not in order \
+                                and fkey not in raw_order:
+                            order.append(fkey)
+            elif key in nodes and key not in order:
                 order.append(key)
+        for key in nodes:
+            if key not in order and not key.startswith(
+                    'hierarchy:'):
+                order.append(key)
+        unlisted_hier = [
+            f"hierarchy:{folder['id']}"
+            for folder in hier_folders
+            if f"hierarchy:{folder['id']}" not in order]
+        if unlisted_hier:
+            placed = [i for i, key in enumerate(order)
+                      if key.startswith('hierarchy:')]
+            if placed:
+                at = placed[-1] + 1
+                order[at:at] = unlisted_hier
+            else:
+                order[:0] = unlisted_hier
         head = [key for key in ('music', 'video')
                 if library_modes[key] == 'head']
         tail = [key for key in ('music', 'video')
@@ -2244,6 +3837,14 @@ class Proxy:
                         'id': 'proxy:vfolder:unclassified',
                         'title': '未分類',
                         'art': self._entry_art({}, host)})
+            elif kind == 'hierarchy':
+                containers.append({
+                    'id': self._hierarchy_object_id(
+                        [], value['id']),
+                    'title': self.hierarchy_display_name(
+                        value),
+                    'art': self._hierarchy_folder_art(
+                        host, value)})
             elif kind in ('music', 'video'):
                 containers.append({
                     'id': f'proxy:{kind}',
@@ -2285,6 +3886,21 @@ class Proxy:
                     title = folder['name']
             container = {'id': object_id, 'title': title,
                          'art': self._entry_art({}, host)}
+        elif object_id.startswith('proxy:hier:'):
+            folder_id, path = self._hierarchy_parse(object_id)
+            folder = self.hierarchy_folder(folder_id)
+            if not path:
+                title = self.hierarchy_display_name(folder)
+                art = self._hierarchy_folder_art(host, folder)
+            else:
+                field, value = path[-1]
+                title = self._hierarchy_title(field, value)
+                if field == 'album' and value:
+                    title = self._hierarchy_album_title(value) \
+                        or title
+                art = self._entry_art({}, host)
+            container = {'id': object_id, 'title': title,
+                         'art': art}
         elif object_id in ('proxy:music', 'proxy:video'):
             container = {
                 'id': object_id,
@@ -2826,14 +4442,24 @@ class Proxy:
                 log(f'could not save media URL map: {exc}')
 
     def register_media_urls(self, didl_text):
-        """Remember MD5 -> ObjectID for every res/art URL in a DIDL."""
+        """Remember MD5 -> ObjectID for every res/art URL in a DIDL.
+
+        Returns the res-only {md5: (object_id, path)}
+        mapping found, so serve_media can retry with
+        Kodi's whole res path after warming (the
+        file-name segment included: a generated name
+        404s even with the right MD5).  Art MD5s are
+        registered in url_map like before but never
+        returned here.
+        """
         if not self.args.rewrite_media_urls or not didl_text:
-            return
+            return {}
         try:
             root = ET.fromstring(didl_text)
         except ET.ParseError:
-            return
+            return {}
         found = {}
+        res_found = {}
         for elem in root.iter():
             if local(elem.tag) not in ('item', 'container'):
                 continue
@@ -2885,14 +4511,25 @@ class Proxy:
                     match = MEDIA_MD5_RE.match(parsed.path)
                     if match:
                         found[match.group(1).lower()] = object_id
+                        if local(child.tag) == 'res':
+                            res_path = parsed.path
+                            if parsed.query:
+                                res_path += '?' + parsed.query
+                            res_found[match.group(1).lower()] \
+                                = (object_id, res_path)
         if not found:
-            return
+            return {}
         with self.url_map_lock:
             changed = any(self.url_map.get(k) != v
                           for k, v in found.items())
             if changed:
                 self.url_map.update(found)
                 self.url_map_dirty = True
+            for res_md5, (object_id, res_path) \
+                    in res_found.items():
+                self.res_md5_by_object[object_id] = res_md5
+                self.res_path_by_object[object_id] = res_path
+        return res_found
 
     def rewrite_media_urls(self, body, host):
         """Point MD5 media URLs in a Browse response at this proxy."""
@@ -2908,7 +4545,7 @@ class Proxy:
             log(f'rewrote {count} media URLs in a Browse response')
         return body
 
-    def _media_attempt(self, handler):
+    def _media_attempt(self, handler, path=None):
         parsed = urllib.parse.urlparse(self.upstream.cd_control)
         conn = http.client.HTTPConnection(
             parsed.hostname, parsed.port or 80, timeout=30)
@@ -2919,7 +4556,8 @@ class Proxy:
             value = handler.headers.get(name)
             if value:
                 headers[name] = value
-        conn.request(handler.command, handler.path, headers=headers)
+        conn.request(handler.command, path or handler.path,
+                     headers=headers)
         return conn, conn.getresponse()
 
     def serve_media(self, handler, md5):
@@ -2953,9 +4591,37 @@ class Proxy:
                     f'via BrowseMetadata')
                 part = self.upstream_browse(
                     object_id, 'BrowseMetadata', '*', 0, 1, '')
-                self.register_media_urls(part['result'])
+                res_found = self.register_media_urls(part['result'])
                 warmed = True
-                conn, resp = self._media_attempt(handler)
+                # The URL we were asked for may be one
+                # this proxy generated from the DB path:
+                # its MD5 can differ from Kodi's when the
+                # path spelling differs, and its file-name
+                # segment is not in Kodi's own encoding
+                # either (hierarchy18 swapped only the
+                # MD5 and still 404ed on the real device,
+                # while the same MD5 played via a smart
+                # playlist).  Warming just taught us the
+                # whole res path Kodi returns for this
+                # ObjectID; retry once with that path
+                # verbatim (the client's Range headers
+                # ride along in _media_attempt).  One
+                # retry only: a second 404 falls through
+                # as-is.  The path itself is never logged.
+                correct = next(
+                    ((known, path)
+                     for known, (oid, path) in res_found.items()
+                     if oid == object_id
+                     and path != handler.path), None)
+                if correct:
+                    correct_md5, retry_path = correct
+                    log(f'media {md5[:8]} self-corrected to '
+                        f'{correct_md5[:8]} after warming; '
+                        f'retrying once with Kodi res path')
+                    conn, resp = self._media_attempt(
+                        handler, retry_path)
+                else:
+                    conn, resp = self._media_attempt(handler)
         except Exception as exc:
             log(f'media {md5[:8]} failed: {exc}')
             handler.send_body(b'upstream error\n', 'text/plain',
@@ -3202,12 +4868,19 @@ class Proxy:
                             "ar.strArtist LIKE ? ESCAPE '\\')")
                         params.append(pattern)
                 elif field == 'upnp:genre':
-                    if 'genre_song' in tables:
+                    genre_table = self._genre_link_table(tables)
+                    if genre_table:
                         conds.append(
-                            'EXISTS (SELECT 1 FROM genre_song gs '
+                            f'EXISTS (SELECT 1 FROM {genre_table} gs '
                             'JOIN genre g ON g.idGenre=gs.idGenre '
                             'WHERE gs.idSong=s.idSong AND '
                             "g.strGenre LIKE ? ESCAPE '\\')")
+                        params.append(pattern)
+                    elif 'strGenres' in song_cols:
+                        # No link table: fall back to the
+                        # denormalised genre string.
+                        conds.append(
+                            "s.strGenres LIKE ? ESCAPE '\\'")
                         params.append(pattern)
             where = ('WHERE ' + ' AND '.join(conds)) if conds else ''
             if want == 'container':
@@ -3241,6 +4914,17 @@ class Proxy:
                 extra += ', s.iDuration'
             else:
                 extra += ', NULL'
+            if 'strGenres' in song_cols:
+                extra += ', s.strGenres'
+            else:
+                extra += ', NULL'
+            if 'strReleaseDate' in song_cols and \
+                    'strOrigReleaseDate' in song_cols:
+                extra += (', COALESCE(NULLIF('
+                          's.strOrigReleaseDate, \'\'), '
+                          's.strReleaseDate)')
+            else:
+                extra += ', NULL'
             base = ('FROM song s JOIN path p ON p.idPath=s.idPath '
                     'LEFT JOIN album al ON al.idAlbum=s.idAlbum '
                     + where)
@@ -3259,7 +4943,8 @@ class Proxy:
                        'file_name': r[2] or '', 'path': r[3] or '',
                        'id_album': r[4], 'album': r[5] or '',
                        'artist': r[6] or '', 'track': r[7],
-                       'duration': r[8]} for r in rows],
+                       'duration': r[8], 'genre': r[9],
+                       'date': r[10]} for r in rows],
                     total, 'item')
         finally:
             conn.close()
@@ -3277,7 +4962,8 @@ class Proxy:
         parts = ['<DIDL-Lite '
                  'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
                  'xmlns:dc="http://purl.org/dc/elements/1.1/" '
-                 'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">']
+                 'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+                 'xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">']
         found = {}
         for row in rows:
             if mode == 'container':
@@ -3292,7 +4978,12 @@ class Proxy:
                     f'<dc:title>{html.escape(row["album"])}'
                     '</dc:title>'
                     '<upnp:class>object.container.album.musicAlbum'
-                    '</upnp:class></container>')
+                    '</upnp:class>'
+                    + (('<upnp:albumArtURI>'
+                        + html.escape(row['art'])
+                        + '</upnp:albumArtURI>')
+                       if row.get('art') else '')
+                    + '</container>')
                 continue
             ext = os.path.splitext(row['file_name'])[1].lower()
             object_id = base64.b64encode(
@@ -3303,30 +4994,101 @@ class Proxy:
                 .encode()).decode()
             full_path = row['path'] + row['file_name']
             md5 = hashlib.md5(full_path.encode()).hexdigest()
+            # Prefer the res MD5 Kodi itself returned for
+            # this song when one is known (learned from a
+            # Kodi Browse or from warming): the DB-path
+            # MD5 can differ from Kodi's when the path
+            # spelling differs, and that URL 404s.  Keep
+            # the computed MD5 registered too, so a queue
+            # built from an older listing can still warm
+            # and self-correct in serve_media.
+            with self.url_map_lock:
+                known_md5 = self.res_md5_by_object.get(object_id)
+                known_path = self.res_path_by_object.get(object_id)
             found[md5] = object_id
-            url = (f'http://{host}/%25/{md5}/'
-                   + urllib.parse.quote(row['file_name']))
-            duration = ''
-            if row.get('duration'):
-                secs = int(row['duration'])
-                duration = (f' duration="{secs // 3600}:'
-                            f'{(secs % 3600) // 60:02d}:'
-                            f'{secs % 60:02d}"')
-            track = (f'<upnp:originalTrackNumber>{row["track"]}'
+            if known_md5 and known_md5 != md5:
+                found[known_md5] = object_id
+                md5 = known_md5
+            if known_path:
+                # Kodi's own res path, learned from a
+                # Kodi Browse or from warming: reuse it
+                # verbatim, file-name segment included.
+                # A generated name 404s even with the
+                # right MD5 (hierarchy19), so this is
+                # the only form known to play.
+                url = f'http://{host}{known_path}'
+            else:
+                # No Kodi res seen for this song yet.
+                # Generate /%25/<md5>/<name> with the
+                # name double-encoded; whether that
+                # name form matches Kodi's is unproven
+                # (it 404ed on the real device), so the
+                # first play relies on serve_media
+                # warming + whole-path retry, after
+                # which known_path takes over.
+                url = (f'http://{host}/%25/{md5}/'
+                       + urllib.parse.quote(
+                           urllib.parse.quote(row['file_name'])))
+            secs = int(row['duration']) \
+                if row.get('duration') else 0
+            duration = (f' duration="{secs // 3600}:'
+                        f'{(secs % 3600) // 60:02d}:'
+                        f'{secs % 60:02d}.000"') if secs else ''
+            # Size is not in the music DB.  Stat only a
+            # plain local path (this proxy runs on the
+            # Kodi host); a network path (smb:// etc.)
+            # is left without size rather than paying a
+            # network stat per listed song.
+            size = row.get('size')
+            if not size and full_path.startswith('/') \
+                    and '://' not in full_path:
+                try:
+                    size = os.path.getsize(full_path)
+                except OSError:
+                    size = None
+            size_attr = f' size="{int(size)}"' if size else ''
+            bitrate = (f' bitrate="{int(size) // secs}"'
+                       if size and secs else '')
+            # iTrack packs disc<<16 | track; clients get
+            # the plain track number Kodi sends.
+            track_no = int(row['track']) & 65535 \
+                if row.get('track') else 0
+            track = (f'<upnp:originalTrackNumber>{track_no}'
                      '</upnp:originalTrackNumber>'
-                     if row.get('track') else '')
+                     if track_no else '')
+            genres = ''.join(
+                f'<upnp:genre>{html.escape(g.strip())}'
+                '</upnp:genre>'
+                for g in str(row.get('genre') or '').split(' / ')
+                if g.strip())
+            dc_date = normalize_dc_date(row.get('date'))
+            date = (f'<dc:date>{dc_date}</dc:date>'
+                    if dc_date else '')
             parts.append(
                 f'<item id="{object_id}" parentID="{parent_id}" '
                 'restricted="1">'
                 f'<dc:title>{html.escape(row["title"])}</dc:title>'
                 '<upnp:class>object.item.audioItem.musicTrack'
                 '</upnp:class>'
+                f'<dc:creator>{html.escape(row["artist"])}'
+                '</dc:creator>'
                 f'<upnp:artist>{html.escape(row["artist"])}'
                 '</upnp:artist>'
                 f'<upnp:album>{html.escape(row["album"])}'
-                '</upnp:album>' + track +
+                '</upnp:album>'
+                + genres + date
+                + (('<upnp:albumArtURI '
+                    'dlna:profileID="JPEG_TN">'
+                    + html.escape(row['art'])
+                    + '</upnp:albumArtURI>')
+                   if row.get('art') else '')
+                + track +
                 f'<res protocolInfo="http-get:*:'
-                f'{mime.get(ext, "audio/*")}:*"{duration}>'
+                f'{mime.get(ext, "audio/*")}:'
+                'DLNA.ORG_OP=01;DLNA.ORG_CI=0;'
+                'DLNA.ORG_FLAGS='
+                '01500000000000000000000000000000"'
+                f'{duration}{size_attr}{bitrate}>'
                 f'{html.escape(url)}</res></item>')
         parts.append('</DIDL-Lite>')
         if found:
@@ -3344,13 +5106,27 @@ class Proxy:
         flag0 = args.get('BrowseFlag', 'BrowseDirectChildren')
         if object_id == '0' and (self.root_entries()
                                  or self.virtual_folders()
-                                 or self.playlist_catalog()):
+                                 or self.playlist_catalog()
+                                 or self.hierarchy_enabled()):
             if flag0 == 'BrowseMetadata':
                 return self.synthetic_metadata_body('0', host)
             start0 = int(args.get('StartingIndex') or 0)
             count0 = int(args.get('RequestedCount') or 0)
             log('Browse root menu')
             return self.root_menu_body(start0, count0, host)
+        if object_id.startswith('proxy:hier:'):
+            folder_id, _path = self._hierarchy_parse(
+                object_id)
+            folder = self.hierarchy_folder(folder_id)
+            if folder is None or not folder['enabled']:
+                return browse_response_body(
+                    self._container_didl([]), 0, 0, '0')
+            if flag0 == 'BrowseMetadata':
+                return self.synthetic_metadata_body(object_id, host)
+            start0 = int(args.get('StartingIndex') or 0)
+            count0 = int(args.get('RequestedCount') or 0)
+            return self.hierarchy_body(
+                object_id, start0, count0, host)
         if object_id.startswith('proxy:vfolder:'):
             if flag0 == 'BrowseMetadata':
                 return self.synthetic_metadata_body(object_id, host)
@@ -3895,6 +5671,8 @@ input[type=text]{width:70%;padding:.45em;background:#0d2733;color:#e6f2f5;
 border:1px solid #2b7f96;border-radius:.35em}
 input[type=file]{color:#e6f2f5}
 .entry{display:flex;gap:.4em;align-items:center;margin:.3em 0}
+.hierarchy-card{display:block;border:1px solid #2b7f96;border-radius:.5em;padding:.8em 1em;margin:.8em 0;background:#0a1f29}
+.hierarchy-card p{margin:.5em 0;line-height:1.6}
 .entry input{flex:1}.crumb button{font-weight:bold}
 #picker div{margin:.35em 0;padding:.35em .5em;border:1px solid #1d5b6b;
 border-radius:.4em;background:#0a1f29}
@@ -3952,7 +5730,7 @@ position:relative}
 .image-drop .placeholder{color:#9aa7ad;padding:.4em;
 font-size:.68rem;line-height:1.35}
 .image-drop.small .placeholder{font-size:.58rem;padding:.25em}
-.image-drop img{width:100%;height:100%;object-fit:contain}
+.image-drop img{width:100%;height:100%;object-fit:contain;-webkit-user-drag:none;user-select:none}
 #tab-tool .rule-head{display:grid;grid-template-columns:1fr 1fr auto;
 gap:.6em;align-items:center}
 #tab-tool .rule-head select{width:100%;box-sizing:border-box}
@@ -3990,6 +5768,7 @@ input[type=number]{width:100%;box-sizing:border-box}
 <button class="tabbtn" id="tabbtn-tool" onclick="showTab('tool')">KODIツール</button>
 <button class="tabbtn" id="tabbtn-vfolder" onclick="showTab('vfolder')">ルートメニュー管理</button>
 <button class="tabbtn" id="tabbtn-addon" onclick="showTab('addon')">KODIアドオン実行</button>
+<button class="tabbtn" id="tabbtn-hierarchy" onclick="showTab('hierarchy')">階層フォルダ</button>
 <button class="tabbtn" id="tabbtn-maintenance" onclick="showTab('maintenance')">メンテナンス</button>
 <button class="tabbtn" id="tabbtn-shutdown" onclick="showTab('shutdown')">システムシャットダウン</button></p>
 <div class="tab active" id="tab-main">
@@ -4096,7 +5875,7 @@ input[type=number]{width:100%;box-sizing:border-box}
 
 <div class="tab" id="tab-vfolder">
 <h2>ルートメニュー管理</h2>
-<p class="note">スマートプレイリストの保存先は変えず、プロキシのルートメニュー表示だけを分類します。プレイリストをフォルダへドラッグ＆ドロップで移動できます。プレイリストは常時複数選択できます。選んでから上部の「移動先を選択」「コピー先を選択」を押し、フォルダを選ぶと実行されます。どのフォルダにも入っていないものは「未分類」に集まります。</p>
+<p class="note">スマートプレイリストの保存先は変えず、プロキシのルートメニュー表示だけを分類します。プレイリストをフォルダへドラッグ＆ドロップで移動できます。プレイリストは常時複数選択できます。選んでから上部の「移動先を選択」「コピー先を選択」を押し、フォルダを選ぶと実行されます。どのフォルダにも入っていないものは「未分類」に集まります。階層フォルダもここに表示され、表示位置の変更のみできます（内容の編集は階層フォルダタブで実施）。</p>
 <p><button class="big-btn" onclick="loadVirtualFolders()">再読み込み</button>
 <button id="vfolderMoveDestBtn" class="big-btn move-btn" onclick="vfSelectDestination('move')">移動先を選択</button>
 <button id="vfolderCopyDestBtn" class="big-btn copy-btn" onclick="vfSelectDestination('copy')">コピー先を選択</button>
@@ -4135,6 +5914,15 @@ input[type=number]{width:100%;box-sizing:border-box}
 <button onclick="saveAddonRegistration()">登録を保存</button></p>
 <div id="addonList"></div>
 
+</div>
+
+<div class="tab" id="tab-hierarchy">
+<h2>階層フォルダ（試作）</h2>
+<p class="note">ルートメニューに階層フォルダを表示し、その配下をKodiの音楽DB（MyMusic*.db）を読み取り専用で引いて、年代・アルバムアーティスト等の段で辿れるようにします。階層フォルダは複数登録でき、それぞれ表示名称・アイコン画像・段の組み合わせ・有効/無効を独立に持てます。判定はアルバム単位で、アルバムの1トラック目のタグで決まります（同じアルバムの曲は同じフォルダに入ります）。フォルダの数値はアルバム数です（アルバム自体の数値は曲数）。1トラック目とアルバム情報のどちらにも年が無いアルバムは「不明」に集まります。変更は「階層フォルダの設定を保存」で即時反映され、再起動は不要です。アイコン画像は保存済みのフォルダについて、下の枠へPNG/JPEG画像をドラッグ＆ドロップするか、枠をクリックしてファイルを選ぶと差し替わります。</p>
+<p class="note">年代・年の取得順は、オリジナル発売日→発売日→旧iYearです。オリジナル年代・オリジナル年はオリジナル発売日だけを使う段で、第1段に置くとオリジナル情報のある曲が先に分かれます（無い曲はその段では「不明」になり、下の段で年代等を置くとそちらで分かれます）。表示名称を空にすると、最初のフォルダは「年代別」、追加したフォルダは「階層フォルダ」に戻ります。</p>
+<div id="hierarchyFolders"></div>
+<p><button onclick="addHierarchyFolder()">＋ 階層フォルダを追加</button>
+<button class="primary" onclick="saveHierarchyFolders()">階層フォルダの設定を保存</button></p>
 </div>
 
 <div class="tab" id="tab-maintenance">
@@ -4214,7 +6002,7 @@ async function load(){
   let c;try{c=await fetchJson('/settings/api/config');}catch(e){msg('設定の読み込みに失敗しました: '+e);return;}
   $('name').value=c.name||'';$('name').placeholder=c.default_name;
   entries=c.entries||[];pinned=c.pinned_entries||[];$('pinnedPages').value=c.pinned_pages??20;$('autoMax').value=c.auto_max??32;$('autoPages').value=c.auto_pages??20;renderEntries();renderPinned();
-  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';$('searchEnabled').value=c.search_enabled===false?'off':'on';itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
+  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';$('searchEnabled').value=c.search_enabled===false?'off':'on';hierarchyFolders=c.hierarchy_folders||[];hierarchyPlaylists=c.playlists||[];renderHierarchyFolders();itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
   const ip=$('iconPreview');
   ip.style.display=c.icon?'block':'none';
   $('iconDropText').style.display=c.icon?'none':'';
@@ -4232,6 +6020,24 @@ function setDragBubble(e){
  try{e.dataTransfer.setDragImage(el,-12,-12);}catch(err){}
  setTimeout(()=>el.remove(),0);
 }
+const INTERNAL_DRAG_TYPE='application/x-kodi-proxy-drag';
+function markInternalDrag(e){
+ try{e.dataTransfer.setData(INTERNAL_DRAG_TYPE,'1');}catch(err){}
+ try{e.dataTransfer.effectAllowed='move';}catch(err){}
+}
+function isInternalDrag(e){
+ const t=(e.dataTransfer&&e.dataTransfer.types)||[];
+ return Array.from(t).includes(INTERNAL_DRAG_TYPE);
+}
+function isFileDrop(e){
+ const t=Array.from((e.dataTransfer&&e.dataTransfer.types)||[]);
+ // Real OS file drops carry 'Files'.  Internal row
+ // drags carry our marker; dragging an <img> carries
+ // text/html / text/uri-list and can also surface a
+ // File in some browsers, so reject those too.
+ return t.includes('Files')&&!t.includes(INTERNAL_DRAG_TYPE)
+  &&!t.includes('text/html');
+}
 let dragUndoStack=[],dragRedoStack=[];
 function dragSnapshot(){return JSON.stringify({entries,vfFolders,vfAssignments,rootOrder});}
 function pushDragHistory(){
@@ -4248,7 +6054,7 @@ async function applyDragSnapshot(text){
  entries=state.entries||[];vfFolders=state.vfFolders||[];vfAssignments=state.vfAssignments||[];rootOrder=state.rootOrder||[];
  renderEntries();renderVirtualTree();
  await save();
- const r=await fetch('/settings/api/vfolders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folders:vfFolders,assignments:vfAssignments,root_order:rootOrder,unclassified_mode:$('unclassifiedMode').value,unclassified_sort:unclassifiedSort,dummy_folder:$('dummyFolder').value})});
+ const r=await fetch('/settings/api/vfolders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folders:vfFolders,assignments:vfAssignments,root_order:rootOrder,unclassified_mode:$('unclassifiedMode').value,unclassified_sort:unclassifiedSort,unclassified_collapsed:unclassifiedCollapsed,dummy_folder:$('dummyFolder').value})});
  const data=await r.json().catch(()=>({}));
  if(r.ok&&data.ok){vfFolders=data.folders;vfAssignments=data.assignments;renderVirtualTree();}
  updateUndoButtons();
@@ -4274,7 +6080,7 @@ function renderEntries(){
     if(e.expand)d.appendChild(document.createTextNode('（配下を自動展開）'));
     const handle=document.createElement('button');
     handle.textContent='ドラッグ＆ドロップで移動';handle.draggable=true;
-    handle.ondragstart=e=>{e.dataTransfer.setData('text/plain',JSON.stringify({kind:'entry',index:i}));setDragBubble(e);};
+    handle.ondragstart=e=>{e.dataTransfer.setData('text/plain',JSON.stringify({kind:'entry',index:i}));markInternalDrag(e);setDragBubble(e);};
     d.appendChild(handle);
     d.ondragover=e=>{e.preventDefault();d.classList.add('drop-target');};
     d.ondragleave=()=>d.classList.remove('drop-target');
@@ -4441,6 +6247,155 @@ async function saveSearchEnabled(){
     body:JSON.stringify({enabled})});
   msg(r.ok?'検索設定を保存しました（即時反映）':'保存に失敗しました');
 }
+const HIERARCHY_FIELDS=[['origdecade','オリジナル年代'],['decade','年代'],['origyear','オリジナル年'],['year','年'],['artist','アーティスト'],['albumartist','アルバムアーティスト'],['genre','ジャンル'],['composer','作曲者'],['conductor','指揮者'],['album','アルバム']];
+let hierarchyFolders=[],hierarchyPlaylists=[];
+function hierarchyDisplayName(f){return f.name||(f.id==='main'?'年代別':'階層フォルダ');}
+function renderHierarchyFolders(){
+  const box=$('hierarchyFolders');if(!box)return;box.innerHTML='';
+  if(!hierarchyFolders.length)box.textContent='（階層フォルダなし。「＋ 階層フォルダを追加」で登録できます）';
+  hierarchyFolders.forEach((f,fi)=>{
+    const card=document.createElement('div');card.className='hierarchy-card';
+    const head=document.createElement('p');
+    const title=document.createElement('strong');
+    title.textContent=(fi+1)+'. '+hierarchyDisplayName(f);
+    head.appendChild(title);
+    [['↑',()=>{if(fi>0){[hierarchyFolders[fi-1],hierarchyFolders[fi]]=[hierarchyFolders[fi],hierarchyFolders[fi-1]];renderHierarchyFolders();}}],
+     ['↓',()=>{if(fi<hierarchyFolders.length-1){[hierarchyFolders[fi+1],hierarchyFolders[fi]]=[hierarchyFolders[fi],hierarchyFolders[fi+1]];renderHierarchyFolders();}}],
+     ['複製',()=>{const c=JSON.parse(JSON.stringify(f));c.id='new'+Date.now().toString(36)+fi;c.name=(f.name||hierarchyDisplayName(f))+' のコピー';hierarchyFolders.splice(fi+1,0,c);renderHierarchyFolders();}],
+     ['削除',()=>{if(confirm('階層フォルダ「'+hierarchyDisplayName(f)+'」を削除しますか？（保存で反映）')){hierarchyFolders.splice(fi,1);renderHierarchyFolders();}}]]
+    .forEach(([t,fn])=>{const b=document.createElement('button');b.textContent=t;b.onclick=fn;if(t==='削除')b.className='danger';head.appendChild(b);});
+    card.appendChild(head);
+    const p1=document.createElement('p');
+    p1.appendChild(document.createTextNode('表示名称 '));
+    const name=document.createElement('input');name.type='text';name.maxLength=128;
+    name.value=f.name||'';name.placeholder=hierarchyDisplayName(f);
+    name.onchange=()=>{f.name=name.value;renderHierarchyFolders();};
+    p1.appendChild(name);
+    p1.appendChild(document.createTextNode(' 有効/無効 '));
+    const en=document.createElement('select');
+    [['on','有効'],['off','無効']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;if((f.enabled!==false)===(v==='on'))o.selected=true;en.appendChild(o);});
+    en.onchange=()=>{f.enabled=en.value==='on';};
+    p1.appendChild(en);
+    card.appendChild(p1);
+    const pp=document.createElement('p');
+    pp.appendChild(document.createTextNode('絞り込みスマートプレイリスト '));
+    const pl=document.createElement('select');
+    const none=document.createElement('option');
+    none.value='';none.textContent='（なし：全件）';
+    if(!f.playlist_path)none.selected=true;
+    pl.appendChild(none);
+    let listed=false;
+    hierarchyPlaylists.forEach(item=>{
+      const o=document.createElement('option');
+      o.value=item.path;o.textContent=item.name;
+      if(item.path===f.playlist_path){o.selected=true;listed=true;}
+      pl.appendChild(o);});
+    if(f.playlist_path&&!listed){
+      const o=document.createElement('option');
+      o.value=f.playlist_path;
+      o.textContent=f.playlist_path+'（見つかりません：空表示）';
+      o.selected=true;pl.appendChild(o);}
+    pl.onchange=()=>{f.playlist_path=pl.value;};
+    pp.appendChild(pl);
+    const note=document.createElement('span');
+    note.className='note';
+    note.textContent=' 選択すると、そのプレイリストに含まれるアルバムだけを対象に階層表示します（曲単位の場合はその曲のアルバム全体）。ランダム・上限のあるプレイリストは開くたびに中身が変わる場合があります。保存で反映します。';
+    pp.appendChild(note);
+    card.appendChild(pp);
+    f.levels=f.levels||['decade','albumartist','album'];
+    f.levels.forEach((field,i)=>{
+      const d=document.createElement('div');d.className='entry';
+      d.appendChild(document.createTextNode((i+1)+'段目 '));
+      const sel=document.createElement('select');
+      HIERARCHY_FIELDS.forEach(([v,label])=>{
+        const o=document.createElement('option');o.value=v;o.textContent=label;
+        if(v===field)o.selected=true;sel.appendChild(o);});
+      sel.onchange=()=>{f.levels[i]=sel.value;};
+      d.appendChild(sel);
+      [['↑',()=>{if(i>0){[f.levels[i-1],f.levels[i]]=[f.levels[i],f.levels[i-1]];renderHierarchyFolders();}}],
+       ['↓',()=>{if(i<f.levels.length-1){[f.levels[i+1],f.levels[i]]=[f.levels[i],f.levels[i+1]];renderHierarchyFolders();}}],
+       ['削除',()=>{f.levels.splice(i,1);renderHierarchyFolders();}]]
+      .forEach(([t,fn])=>{const b=document.createElement('button');
+        b.textContent=t;b.onclick=fn;if(t==='削除')b.className='danger';
+        d.appendChild(b);});
+      card.appendChild(d);});
+    if(!f.levels.length){const d=document.createElement('p');d.textContent='（段なし。1つ以上追加してください）';card.appendChild(d);}
+    const p2=document.createElement('p');
+    const add=document.createElement('button');add.textContent='＋ 段を追加';
+    add.onclick=()=>{const used=new Set(f.levels);
+      const next=HIERARCHY_FIELDS.map(([v])=>v).find(v=>!used.has(v));
+      if(!next){msg('追加できる段がありません');return;}
+      f.levels.push(next);renderHierarchyFolders();};
+    p2.appendChild(add);
+    card.appendChild(p2);
+    [['dateadded_fallback','年代・年の最終候補にライブラリ追加日を使う（使ったフォルダには「（追加日）」と表示）'],
+     ['path_fallback','年代・年の最終候補にパス中の年を使う（フォルダ名の[YYYY-MM-DD]形式を優先。誤判定があり得ます。使ったフォルダには「（パス）」と表示。変更で即時保存）']]
+    .forEach(([key,label])=>{
+      const p=document.createElement('p');
+      p.appendChild(document.createTextNode(label+' '));
+      const sel=document.createElement('select');
+      [['off','使わない'],['on','使う']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;if(!!f[key]===(v==='on'))o.selected=true;sel.appendChild(o);});
+      sel.onchange=()=>{f[key]=sel.value==='on';saveHierarchyFolders();};
+      p.appendChild(sel);card.appendChild(p);});
+    const pd=document.createElement('p');
+    const diagBtn=document.createElement('button');
+    diagBtn.textContent='年判定の内訳を確認';
+    const diagOut=document.createElement('span');
+    diagBtn.onclick=async()=>{
+      diagOut.textContent=' 確認中…';
+      const r=await fetch('/settings/api/hierarchy-folders/diagnose?id='+encodeURIComponent(f.id));
+      const d=await r.json().catch(()=>({}));
+      if(d.ok&&d.counts){const c=d.counts;
+        diagOut.textContent=' アルバム'+c.total+'件中、タグの年 '+c.tag+'件／フォルダ名の日付[YYYY-MM-DD]等 '+c.path_bracket+'件／ライブラリ追加日 '+c.dateadded+'件／パス中の年 '+c.path_bare+'件／不明 '+c.unknown+'件（最終候補を両方使う場合の内訳）';}
+      else diagOut.textContent=' '+(d.error||'確認に失敗しました');};
+    pd.appendChild(diagBtn);pd.appendChild(diagOut);
+    card.appendChild(pd);
+    const drop=document.createElement('div');drop.className='image-drop';
+    drop.title='クリックして画像を選択';
+    const ph=document.createElement('span');ph.className='placeholder';
+    ph.textContent='アイコン: ドラッグ＆ドロップ・クリックして選択も可能';
+    const img=document.createElement('img');img.alt='';img.draggable=false;
+    if(f.icon){img.src='/settings/api/hierarchy-folders/icon?id='+encodeURIComponent(f.id)+'&t='+Date.now();ph.style.display='none';}
+    else img.style.display='none';
+    drop.appendChild(ph);drop.appendChild(img);
+    card.appendChild(drop);
+    setupDropFrame(drop,file=>uploadHierarchyIconFile(f,file));
+    const p3=document.createElement('p');
+    const del=document.createElement('button');del.textContent='アイコンを削除';del.className='danger';
+    del.onclick=()=>deleteHierarchyIcon(f);
+    p3.appendChild(del);card.appendChild(p3);
+    box.appendChild(card);
+  });
+}
+function addHierarchyFolder(){
+  hierarchyFolders.push({id:'new'+Date.now().toString(36),
+    name:hierarchyFolders.length?'':'年代別',enabled:true,
+    levels:['genre','decade','albumartist','album'],
+    dateadded_fallback:false,path_fallback:false,playlist_path:'',icon:false});
+  renderHierarchyFolders();
+}
+async function saveHierarchyFolders(){
+  const r=await fetch('/settings/api/hierarchy-folders',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({folders:hierarchyFolders})});
+  if(r.ok){const d=await r.json();hierarchyFolders=d.hierarchy_folders||hierarchyFolders;
+    renderHierarchyFolders();msg('階層フォルダの設定を保存しました（即時反映）');}
+  else{const d=await r.json().catch(()=>({}));
+    msg('保存に失敗しました: '+(d.error||r.status));}
+}
+async function uploadHierarchyIconFile(f,file){
+  const buf=await file.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);
+  for(let i=0;i<bytes.length;i+=8192){bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));}
+  const r=await fetch('/settings/api/hierarchy-folders/icon',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder_id:f.id,data_base64:btoa(bin)})});
+  if(r.ok){msg('アイコンを保存しました（即時反映）');load();}
+  else{const d=await r.json().catch(()=>({}));msg('アイコンの保存に失敗しました: '+(d.error||r.status));}
+}
+async function deleteHierarchyIcon(f){
+  const r=await fetch('/settings/api/hierarchy-folders/icon/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder_id:f.id})});
+  msg(r.ok?'アイコンを削除しました（即時反映）':'削除に失敗しました');
+  if(r.ok)load();
+}
+
 async function restartProxy(){
   if(!confirm('設定を保存してプロキシを再起動します。再起動中は数秒間、閲覧と再生が止まります。よろしいですか？'))return;
   if(!await save())return;
@@ -4549,14 +6504,14 @@ async function executeKodiAddon(addonid,name){
  msg(r.ok&&data.ok?'アドオンを実行しました: '+name:'実行に失敗しました: '+(data.error||r.status));
 }
 
-let vfFolders=[],vfAssignments=[],vfPlaylists=[],vfSelection=[],vfMulti=true,vfDestMode=null,rootOrder=[],unclassifiedSort='asc',musicLibraryMode='head',videoLibraryMode='head',musicLibraryUiPos='head',videoLibraryUiPos='head';
+let vfFolders=[],vfAssignments=[],vfPlaylists=[],vfHierarchyFolders=[],vfSelection=[],vfMulti=true,vfDestMode=null,rootOrder=[],unclassifiedSort='asc',unclassifiedCollapsed=false,musicLibraryMode='head',videoLibraryMode='head',musicLibraryUiPos='head',videoLibraryUiPos='head';
 const vfCollapsed=new Set();
 async function loadVirtualFolders(){
  const box=$('vfolderTree');box.textContent='読み込み中…';
  try{
   const data=await fetchJson('/settings/api/vfolders');
-  vfFolders=data.folders||[];vfAssignments=data.assignments||[];vfPlaylists=data.playlists||[];
-  rootOrder=data.root_order||[];unclassifiedSort=data.unclassified_sort||'asc';
+  vfFolders=data.folders||[];vfAssignments=data.assignments||[];vfPlaylists=data.playlists||[];vfHierarchyFolders=data.hierarchy_folders||[];
+  rootOrder=data.root_order||[];unclassifiedSort=data.unclassified_sort||'asc';unclassifiedCollapsed=!!data.unclassified_collapsed;
   if(data.entries)entries=data.entries;
   musicLibraryMode=data.music_library_mode||'head';
   videoLibraryMode=data.video_library_mode||'head';
@@ -4569,7 +6524,7 @@ async function loadVirtualFolders(){
  }catch(e){box.textContent='読み込み失敗: '+e;}
 }
 async function saveVirtualFolders(){
- const r=await fetch('/settings/api/vfolders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folders:vfFolders,assignments:vfAssignments,root_order:rootOrder,unclassified_mode:$('unclassifiedMode').value,unclassified_sort:unclassifiedSort,dummy_folder:$('dummyFolder').value,music_library_mode:musicLibraryMode,video_library_mode:videoLibraryMode})});
+ const r=await fetch('/settings/api/vfolders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folders:vfFolders,assignments:vfAssignments,root_order:rootOrder,unclassified_mode:$('unclassifiedMode').value,unclassified_sort:unclassifiedSort,unclassified_collapsed:unclassifiedCollapsed,dummy_folder:$('dummyFolder').value,music_library_mode:musicLibraryMode,video_library_mode:videoLibraryMode})});
  const data=await r.json().catch(()=>({}));
  if(r.ok&&data.ok){vfFolders=data.folders;vfAssignments=data.assignments;rootOrder=data.root_order||rootOrder;msg('保存しました');}
  else msg('仮想フォルダの保存に失敗しました: '+(data.error||r.status));
@@ -4605,7 +6560,7 @@ function vfPlaylistRow(path,fromFolder){
   handle.onclick=e=>e.stopPropagation();
   handle.ondragstart=e=>{
    const list=(vfMulti&&isSel)?vfSelection:[{path,from:fromFolder}];
-   e.dataTransfer.setData('text/plain',JSON.stringify({kind:'playlist',list}));
+   e.dataTransfer.setData('text/plain',JSON.stringify({kind:'playlist',list}));markInternalDrag(e);
    setDragBubble(e);
   };
   d.appendChild(handle);
@@ -4633,7 +6588,7 @@ function vfFolderNode(folder){
  toggle.onclick=()=>{vfCollapsed.has(folder.id)?vfCollapsed.delete(folder.id):vfCollapsed.add(folder.id);renderVirtualTree();};
  head.appendChild(toggle);
  const frame=document.createElement('div');frame.className='image-drop small';
- if(folder.icon_file){const img=document.createElement('img');img.src='/settings/api/vfolders/icon?id='+encodeURIComponent(folder.id)+'&t='+Date.now();frame.appendChild(img);}
+ if(folder.icon_file){const img=document.createElement('img');img.draggable=false;img.src='/settings/api/vfolders/icon?id='+encodeURIComponent(folder.id)+'&t='+Date.now();frame.appendChild(img);}
  else{const ph=document.createElement('span');ph.className='placeholder';ph.textContent='ドラッグ＆ドロップ・クリックして選択も可能';frame.appendChild(ph);}
  setupDropFrame(frame,f=>vfUploadIcon(folder,f));
  head.appendChild(frame);
@@ -4641,7 +6596,7 @@ function vfFolderNode(folder){
  const mk=(label,fn)=>{const b=document.createElement('button');b.textContent=label;b.onclick=fn;head.appendChild(b);return b;};
  const fhandle=document.createElement('button');
  fhandle.textContent='ドラッグ＆ドロップで移動';fhandle.draggable=true;
- fhandle.ondragstart=e=>{e.stopPropagation();e.dataTransfer.setData('text/plain',JSON.stringify({kind:'folder',id:folder.id}));setDragBubble(e);};
+ fhandle.ondragstart=e=>{e.stopPropagation();e.dataTransfer.setData('text/plain',JSON.stringify({kind:'folder',id:folder.id}));markInternalDrag(e);setDragBubble(e);};
  head.appendChild(fhandle);
  mk('昇順',()=>vfSortFolder(folder.id,1));
  mk('降順',()=>vfSortFolder(folder.id,-1));
@@ -4663,6 +6618,13 @@ function vfFolderNode(folder){
  head.ondrop=e=>{e.preventDefault();e.stopPropagation();head.classList.remove('drop-target');
   try{const d=JSON.parse(e.dataTransfer.getData('text/plain'));
    if(d.kind==='folder')vfDropFolder(d.id,folder.id);
+   else if(d.kind==='rootnode'){
+    if(folder.parent_id){msg('階層フォルダなどのルート項目は仮想フォルダへ入れられません。表示位置の変更のみできます');}
+    else{pushDragHistory();ensureRootOrder();
+     rootOrder=rootOrder.filter(k=>k!==d.key);
+     rootOrder.splice(rootOrder.indexOf('vf:'+folder.id),0,d.key);
+     saveVirtualFolders();}
+   }
    else vfMoveMany(d.list||[{path:d.path,from:d.from}],folder.id,false);
   }catch(err){}};
  if(!vfCollapsed.has(folder.id)){
@@ -4701,6 +6663,7 @@ function setupVirtualRootDrop(){
  zone.ondrop=e=>{e.preventDefault();zone.classList.remove('drop-target');
   try{const d=JSON.parse(e.dataTransfer.getData('text/plain'));
    if(d.kind==='folder')vfDropFolderRoot(d.id);
+   else if(d.kind==='rootnode'){pushDragHistory();ensureRootOrder();rootOrder=rootOrder.filter(k=>k!==d.key);rootOrder.push(d.key);saveVirtualFolders();}
   }catch(err){}};
 }
 function vfDropFolder(id,targetId){
@@ -4780,14 +6743,27 @@ function ensureRootOrder(){
  vfFolders.filter(f=>!f.parent_id).forEach(f=>keys.push('vf:'+f.id));
  keys.push('unclassified');
  entries.forEach(e=>keys.push(entryKey(e)));
-
- rootOrder=rootOrder.filter(k=>keys.includes(k));
+ vfHierarchyFolders.forEach(f=>keys.push('hierarchy:'+f.id));
+ // Legacy key 'hierarchy' is the first folder.
+ rootOrder=rootOrder.map(k=>k==='hierarchy'?'hierarchy:main':k);
+ rootOrder=rootOrder.filter((k,i)=>keys.includes(k)&&rootOrder.indexOf(k)===i);
+ // Hierarchy folders with no registered position
+ // default to the front of rootOrder, i.e. just below
+ // the head Music/Video Library rows.  When another
+ // hierarchy folder is already placed, new ones
+ // follow it.  Registered positions are kept.
+ const missingHier=keys.filter(k=>k.startsWith('hierarchy:')&&!rootOrder.includes(k));
  keys.forEach(k=>{
-  if(rootOrder.includes(k))return;
+  if(rootOrder.includes(k)||k.startsWith('hierarchy:'))return;
   if(k.startsWith('vf:')&&rootOrder.includes('unclassified'))
    rootOrder.splice(rootOrder.indexOf('unclassified'),0,k);
   else rootOrder.push(k);
  });
+ if(missingHier.length){
+  let at=-1;rootOrder.forEach((x,i)=>{if(x.startsWith('hierarchy:'))at=i;});
+  if(at>=0)rootOrder.splice(at+1,0,...missingHier);
+  else rootOrder.unshift(...missingHier);
+ }
  return rootOrder;
 }
 function vfSaveRootSettings(){saveVirtualFolders().then(()=>loadVirtualFolders());}
@@ -4822,14 +6798,27 @@ function ensureRootOrder(){
  vfFolders.filter(f=>!f.parent_id).forEach(f=>keys.push('vf:'+f.id));
  keys.push('unclassified');
  entries.forEach(e=>keys.push(entryKey(e)));
-
- rootOrder=rootOrder.filter(k=>keys.includes(k));
+ vfHierarchyFolders.forEach(f=>keys.push('hierarchy:'+f.id));
+ // Legacy key 'hierarchy' is the first folder.
+ rootOrder=rootOrder.map(k=>k==='hierarchy'?'hierarchy:main':k);
+ rootOrder=rootOrder.filter((k,i)=>keys.includes(k)&&rootOrder.indexOf(k)===i);
+ // Hierarchy folders with no registered position
+ // default to the front of rootOrder, i.e. just below
+ // the head Music/Video Library rows.  When another
+ // hierarchy folder is already placed, new ones
+ // follow it.  Registered positions are kept.
+ const missingHier=keys.filter(k=>k.startsWith('hierarchy:')&&!rootOrder.includes(k));
  keys.forEach(k=>{
-  if(rootOrder.includes(k))return;
-  if((k==='music'||k==='video')&&rootOrder.includes('unclassified'))
+  if(rootOrder.includes(k)||k.startsWith('hierarchy:'))return;
+  if(k.startsWith('vf:')&&rootOrder.includes('unclassified'))
    rootOrder.splice(rootOrder.indexOf('unclassified'),0,k);
   else rootOrder.push(k);
  });
+ if(missingHier.length){
+  let at=-1;rootOrder.forEach((x,i)=>{if(x.startsWith('hierarchy:'))at=i;});
+  if(at>=0)rootOrder.splice(at+1,0,...missingHier);
+  else rootOrder.unshift(...missingHier);
+ }
  return rootOrder;
 }
 function vfSaveRootSettings(){saveVirtualFolders().then(()=>loadVirtualFolders());}
@@ -4866,12 +6855,40 @@ function rootEntryRow(entry){
  head.appendChild(inp);
  if(entry.expand)head.appendChild(document.createTextNode('（配下を自動展開）'));
  const handle=document.createElement('button');handle.textContent='ドラッグ＆ドロップで移動';handle.draggable=true;
- handle.ondragstart=e=>{e.dataTransfer.setData('text/plain',JSON.stringify({kind:'rootnode',key:entryKey(entry)}));setDragBubble(e);};
+ handle.ondragstart=e=>{e.dataTransfer.setData('text/plain',JSON.stringify({kind:'rootnode',key:entryKey(entry)}));markInternalDrag(e);setDragBubble(e);};
  head.appendChild(handle);
  const del=document.createElement('button');del.textContent='削除';del.className='danger';
  del.onclick=()=>{entries.splice(i,1);renderEntries();save();renderVirtualTree();};
  head.appendChild(del);
  d.appendChild(head);rootNodeDrop(head,entryKey(entry));
+ return d;
+}
+function hierarchyRootRow(folder){
+ const key='hierarchy:'+folder.id;
+ const d=document.createElement('div');d.className='vf-folder';
+ const head=document.createElement('div');head.className='vf-head';
+ if(folder.icon){
+  const frame=document.createElement('div');frame.className='image-drop small';
+  const img=document.createElement('img');img.draggable=false;
+  img.src='/settings/api/hierarchy-folders/icon?id='+encodeURIComponent(folder.id)+'&t='+Date.now();
+  frame.appendChild(img);head.appendChild(frame);
+ }
+ const name=document.createElement('span');name.className='vf-name';
+ name.textContent=folder.display_name||folder.name||'年代別';
+ head.appendChild(name);
+ if(!folder.enabled){
+  const off=document.createElement('span');off.className='note';
+  off.textContent='（無効：ルートメニューには表示されません）';
+  head.appendChild(off);
+ }
+ const note=document.createElement('span');note.className='note';
+ note.textContent='内容の編集は階層フォルダタブで実施';
+ head.appendChild(note);
+ const handle=document.createElement('button');
+ handle.textContent='ドラッグ＆ドロップで移動';handle.draggable=true;
+ handle.ondragstart=e=>{e.dataTransfer.setData('text/plain',JSON.stringify({kind:'rootnode',key}));markInternalDrag(e);setDragBubble(e);};
+ head.appendChild(handle);
+ d.appendChild(head);rootNodeDrop(head,key);
  return d;
 }
 function renderVirtualTree(){
@@ -4898,6 +6915,9 @@ function renderVirtualTree(){
   if(key.startsWith('vf:')){
    const f=vfFolders.find(x=>x.id===key.slice(3));
    if(f)box.appendChild(vfFolderNode(f));
+  }else if(key.startsWith('hierarchy:')){
+   const f=vfHierarchyFolders.find(x=>x.id===key.slice(10));
+   if(f)box.appendChild(hierarchyRootRow(f));
   }else if(key.startsWith('entry:')){
    const e=entries.find(x=>entryKey(x)===key);
    if(e)box.appendChild(rootEntryRow(e));
@@ -4908,7 +6928,14 @@ function renderVirtualTree(){
  });
  const wrap=unclassifiedNode||document.createElement('div');wrap.className='vf-folder';
  const head=document.createElement('div');head.className='vf-head';
- const name=document.createElement('span');name.className='vf-name';name.textContent='未分類（'+un.length+'件）';head.appendChild(name);
+ const toggle=document.createElement('button');
+ toggle.textContent=unclassifiedCollapsed?'▸':'▾';
+ toggle.title=unclassifiedCollapsed?'未分類を開く':'未分類を折りたたむ';
+ toggle.setAttribute('aria-label',toggle.title);
+ toggle.setAttribute('aria-expanded',unclassifiedCollapsed?'false':'true');
+ toggle.onclick=e=>{e.stopPropagation();unclassifiedCollapsed=!unclassifiedCollapsed;saveVirtualFolders();};
+ head.appendChild(toggle);
+ const name=document.createElement('span');name.className='vf-name';name.textContent='未分類（'+un.length+'件）'+(unclassifiedCollapsed?'（折りたたみ中）':'');head.appendChild(name);
  [['昇順','asc'],['降順','desc']].forEach(([label,dir])=>{
   const b=document.createElement('button');b.textContent=label;
   if(unclassifiedSort===dir)b.className='added';
@@ -4936,7 +6963,7 @@ function renderVirtualTree(){
      saveVirtualFolders();}
    }
   }catch(err){}};
- un.forEach(p=>wrap.appendChild(vfPlaylistRow(p.path,'')));
+ if(!unclassifiedCollapsed)un.forEach(p=>wrap.appendChild(vfPlaylistRow(p.path,'')));
  ['music','video'].forEach(kind=>{
   const pos=kind==='music'?musicLibraryUiPos:videoLibraryUiPos;
   if(pos!=='head')box.appendChild(libraryRow(kind));
@@ -4984,9 +7011,15 @@ function setupDropFrame(el,onFile){
   input.onchange=()=>{if(input.files&&input.files[0])onFile(input.files[0]);};
   input.click();
  });
- ['dragenter','dragover'].forEach(ev=>el.addEventListener(ev,e=>{e.preventDefault();el.classList.add('dragover');}));
- ['dragleave','drop'].forEach(ev=>el.addEventListener(ev,e=>{e.preventDefault();el.classList.remove('dragover');}));
- el.addEventListener('drop',e=>{const f=e.dataTransfer.files&&e.dataTransfer.files[0];if(f)onFile(f);});
+ ['dragenter','dragover'].forEach(ev=>el.addEventListener(ev,e=>{
+  if(!isFileDrop(e))return;  // internal row drags pass through
+  e.preventDefault();e.stopPropagation();el.classList.add('dragover');}));
+ ['dragleave','drop'].forEach(ev=>el.addEventListener(ev,e=>{
+  if(ev==='drop'&&!isFileDrop(e)){el.classList.remove('dragover');return;}
+  e.preventDefault();e.stopPropagation();el.classList.remove('dragover');}));
+ el.addEventListener('drop',e=>{
+  if(!isFileDrop(e))return;
+  const f=e.dataTransfer.files&&e.dataTransfer.files[0];if(f)onFile(f);});
 }
 async function uploadIconFile(f){
   const r=await fetch('/settings/api/icon',{method:'POST',body:f});
@@ -5074,9 +7107,10 @@ function previewPlaylistImage(input){const f=input.files&&input.files[0];if(!f)r
 function setupImageDrop(){
  const zone=$('imageDrop');if(!zone||zone.dataset.ready)return;zone.dataset.ready='1';
  zone.addEventListener('click',()=>$('imageInput').click());
- ['dragenter','dragover'].forEach(ev=>zone.addEventListener(ev,e=>{e.preventDefault();zone.classList.add('dragover');}));
- ['dragleave','drop'].forEach(ev=>zone.addEventListener(ev,e=>{e.preventDefault();zone.classList.remove('dragover');}));
+ ['dragenter','dragover'].forEach(ev=>zone.addEventListener(ev,e=>{if(!isFileDrop(e))return;e.preventDefault();zone.classList.add('dragover');}));
+ ['dragleave','drop'].forEach(ev=>zone.addEventListener(ev,e=>{if(ev==='drop'&&!isFileDrop(e)){zone.classList.remove('dragover');return;}e.preventDefault();zone.classList.remove('dragover');}));
  zone.addEventListener('drop',e=>{
+  if(!isFileDrop(e))return;
   const files=e.dataTransfer.files;if(!files||!files.length)return;
   try{$('imageInput').files=files;}catch(err){}
   previewPlaylistImage({files});
@@ -5106,9 +7140,9 @@ results.add(t);
 const katakana = t.replace(/[\u3041-\u3096]/g, m => String.fromCharCode(m.charCodeAt(0) + 0x60));
 results.add(katakana);
 });
-const romanMap = {'あ':['a'],'い':['i'],'う':['u'],'え':['e'],'お':['o'],'か':['ka'],'き':['ki'],'く':['ku'],'け':['ke'],'こ':['ko'],'さ':['sa'],'し':['shi','si'],'す':['su'],'せ':['se'],'そ':['so'],'た':['ta'],'ち':['chi','ti'],'つ':['tsu','tu'],'て':['te'],'と':['to'],'な':['na'],'に':['ni'],'ぬ':['nu'],'ね':['ne'],'の':['no'],'は':['ha'],'ひ':['hi'],'ふ':['fu','hu'],'へ':['he'],'ほ':['ho'],'ま':['ma'],'み':['mi'],'む':['mu'],'め':['me'],'も':['mo'],'や':['ya'],'ゆ':['yu'],'よ':['yo'],'ら':['ra'],'り':['ri'],'る':['ru'],'れ':['re'],'ろ':['ro'],'わ':['wa'],'を':['wo','o'],'ん':['n','nn'],'が':['ga'],'ぎ':['gi'],'ぐ':['gu'],'げ':['ge'],'ご':['go'],'ざ':['za'],'じ':['ji','zi'],'ず':['zu'],'ぜ':['ze'],'ぞ':['zo'],'だ':['da'],'ぢ':['ji','di'],'づ':['zu','du'],'て':['de'],'ど':['do'],'ば':['ba'],'び':['bi'],'ぶ':['bu'],'べ':['be'],'ぼ':['bo'],'ぱ':['pa'],'ぴ':['pi'],'ぷ':['pu'],'ぺ':['pe'],'ぽ':['po'],'きゃ':['kya'],'きゅ':['kyu'],'きょ':['kyo'],'しゃ':['sha','sya'],'しゅ':['shu','syu'],'しょ':['sho','syo'],'ちゃ':['cha','tya'],'ちゅ':['chu','tyu'],'ちょ':['cho','tyo'],'にゃ':['nya'],'にゅ':['nyu'],'にょ':['nyo'],'ひゃ':['hya'],'ひゅ':['hyu'],'ひょ':['hyo'],'みゃ':['mya'],'みゅ':['myu'],'みょ':['myo'],'りゃ':['rya'],'りゅ':['ryu'],'りょ':['ryo'],'ぎゃ':['gya'],'ぎゅ':['gyu'],'ぎょ':['gyo'],'じゃ':['ja','zya'],'じゅ':['ju','zyu'],'じょ':['jo','zyo'],'びゃ':['bya'],'びゅ':['byu'],'びょ':['byo'],'ぴゃ':['pya'],'ぴゅ':['pyu'],'ぴょ':['pyo'],'っ':['t','s','k','p']};
+const romanMap = {'あ':['a'],'い':['i'],'う':['u'],'え':['e'],'お':['o'],'か':['ka'],'き':['ki'],'く':['ku'],'け':['ke'],'こ':['ko'],'さ':['sa'],'し':['shi','si'],'す':['su'],'せ':['se'],'そ':['so'],'た':['ta'],'ち':['chi','ti'],'つ':['tsu','tu'],'て':['te'],'と':['to'],'な':['na'],'に':['ni'],'ぬ':['nu'],'ね':['ne'],'の':['no'],'は':['ha'],'ひ':['hi'],'ふ':['fu','hu'],'へ':['he'],'ほ':['ho'],'ま':['ma'],'み':['mi'],'む':['mu'],'め':['me'],'も':['mo'],'や':['ya'],'ゆ':['yu'],'よ':['yo'],'ら':['ra'],'り':['ri'],'る':['ru'],'れ':['re'],'ろ':['ro'],'わ':['wa'],'を':['wo','o'],'ん':['n','nn'],'が':['ga'],'ぎ':['gi'],'ぐ':['gu'],'げ':['ge'],'ご':['go'],'ざ':['za'],'じ':['ji','zi'],'ず':['zu'],'ぜ':['ze'],'ぞ':['zo'],'だ':['da'],'ぢ':['ji','di'],'づ':['zu','du'],'で':['de'],'ど':['do'],'ば':['ba'],'び':['bi'],'ぶ':['bu'],'べ':['be'],'ぼ':['bo'],'ぱ':['pa'],'ぴ':['pi'],'ぷ':['pu'],'ぺ':['pe'],'ぽ':['po'],'きゃ':['kya'],'きゅ':['kyu'],'きょ':['kyo'],'しゃ':['sha','sya'],'しゅ':['shu','syu'],'しょ':['sho','syo'],'ちゃ':['cha','tya'],'ちゅ':['chu','tyu'],'ちょ':['cho','tyo'],'にゃ':['nya'],'にゅ':['nyu'],'にょ':['nyo'],'ひゃ':['hya'],'ひゅ':['hyu'],'ひょ':['hyo'],'みゃ':['mya'],'みゅ':['myu'],'みょ':['myo'],'りゃ':['rya'],'りゅ':['ryu'],'りょ':['ryo'],'ぎゃ':['gya'],'ぎゅ':['gyu'],'ぎょ':['gyo'],'じゃ':['ja','zya'],'じゅ':['ju','zyu'],'じょ':['jo','zyo'],'びゃ':['bya'],'びゅ':['byu'],'びょ':['byo'],'ぴゃ':['pya'],'ぴゅ':['pyu'],'ぴょ':['pyo'],'っ':['t','s','k','p'],'ぁ':['a','xa'],'ぃ':['i','xi'],'ぅ':['u','xu'],'ぇ':['e','xe'],'ぉ':['o','xo'],'ゃ':['ya','xya'],'ゅ':['yu','xyu'],'ょ':['yo','xyo'],'ゎ':['wa','xwa'],'ゕ':['ka','xka'],'ゖ':['ke','xke'],'ゐ':['wi','i'],'ゑ':['we','e'],'ゔ':['vu'],'ふぁ':['fa'],'ふぃ':['fi'],'ふぇ':['fe'],'ふぉ':['fo'],'ふゅ':['fyu'],'うぃ':['wi'],'うぇ':['we'],'うぉ':['wo'],'ゔぁ':['va'],'ゔぃ':['vi'],'ゔぇ':['ve'],'ゔぉ':['vo'],'てぃ':['ti'],'でぃ':['di'],'とぅ':['tu'],'どぅ':['du'],'しぇ':['she','sye'],'ちぇ':['che','tye'],'じぇ':['je','zye'],'つぁ':['tsa'],'つぃ':['tsi'],'つぇ':['tse'],'つぉ':['tso'],'くぁ':['kwa'],'くぃ':['kwi'],'くぇ':['kwe'],'くぉ':['kwo'],'ぐぁ':['gwa'],'すぃ':['si'],'ずぃ':['zi']};
 function toRoman(str) {
-let s = str.replace(/\u3000/g, ' ');
+let s = str.replace(/\u3000/g, ' ').replace(/[\u30a1-\u30f6]/g, m => String.fromCharCode(m.charCodeAt(0) - 0x60));
 let patterns = [''];
 let i = 0;
 while (i < s.length) {
@@ -5124,7 +7158,17 @@ i += 2; found = true;
 }
 if (!found) {
 let singleChar = s.substring(i, i + 1);
-if (romanMap[singleChar]) {
+if (singleChar === 'ー') {
+let nextPatterns = [];
+patterns.forEach(p => {
+let m = p.match(/[aiueo]$/);
+let vowel = m ? m[0] : '';
+if (vowel) nextPatterns.push(p + vowel);
+nextPatterns.push(p);
+nextPatterns.push(p + '-');
+});
+patterns = [...new Set(nextPatterns)];
+} else if (romanMap[singleChar]) {
 let nextPatterns = [];
 patterns.forEach(p => {
 if (singleChar === 'っ' && i + 1 < s.length) {
@@ -5311,9 +7355,9 @@ async function restoreDroppedFiles(fileList){
 }
 function setupPlaylistDrop(){
  const zone=$('playlistDrop');if(!zone||zone.dataset.ready)return;zone.dataset.ready='1';
- ['dragenter','dragover'].forEach(ev=>zone.addEventListener(ev,e=>{e.preventDefault();zone.style.background='#0e7c86';}));
- ['dragleave','drop'].forEach(ev=>zone.addEventListener(ev,e=>{e.preventDefault();zone.style.background='';}));
- zone.addEventListener('drop',e=>restoreDroppedFiles(e.dataTransfer.files));
+ ['dragenter','dragover'].forEach(ev=>zone.addEventListener(ev,e=>{if(!isFileDrop(e))return;e.preventDefault();zone.style.background='#0e7c86';}));
+ ['dragleave','drop'].forEach(ev=>zone.addEventListener(ev,e=>{if(ev==='drop'&&!isFileDrop(e)){zone.style.background='';return;}e.preventDefault();zone.style.background='';}));
+ zone.addEventListener('drop',e=>{if(isFileDrop(e))restoreDroppedFiles(e.dataTransfer.files);});
 }
 async function restorePlaylists(){
  const f=$('restoreZip').files&&$('restoreZip').files[0];if(!f){msg('リストア用zipを選んでください');return;}
@@ -5459,6 +7503,24 @@ class Handler(BaseHTTPRequestHandler):
                 'filter_didl_mode': self.proxy.filter_didl_mode(),
                 'gzip_didl_mode': self.proxy.gzip_didl_mode(),
                 'search_enabled': self.proxy.search_enabled(),
+                'hierarchy_enabled':
+                    self.proxy.hierarchy_enabled(),
+                'hierarchy_levels':
+                    self.proxy.hierarchy_levels(),
+                'hierarchy_year_dateadded_fallback':
+                    self.proxy.hierarchy_year_fallbacks()[0],
+                'hierarchy_year_path_fallback':
+                    self.proxy.hierarchy_year_fallbacks()[1],
+                'hierarchy_name':
+                    str(self.proxy.config.get(
+                        'hierarchy_name') or ''),
+                'hierarchy_icon':
+                    bool(self.proxy.hierarchy_icon_path()),
+                'hierarchy_folders': [
+                    self.proxy._hierarchy_folder_public(f)
+                    for f in
+                    self.proxy.hierarchy_folders()],
+                'playlists': self.proxy.playlist_catalog(),
                 'item_history':
                     self.proxy.item_history_counts(),
                 'version': VERSION,
@@ -5488,6 +7550,9 @@ class Handler(BaseHTTPRequestHandler):
                     'unclassified_mode') or 'show',
                 'unclassified_sort': self.proxy.config.get(
                     'unclassified_sort') or 'asc',
+                'unclassified_collapsed': bool(
+                    self.proxy.config.get(
+                        'unclassified_collapsed')),
                 'dummy_folder': self.proxy.config.get(
                     'dummy_folder') or 'smart',
                 'entries': self.proxy.root_entries(),
@@ -5504,7 +7569,50 @@ class Handler(BaseHTTPRequestHandler):
                 'music_library_ui_pos': self.proxy.config.get(
                     'music_library_ui_pos') or 'head',
                 'video_library_ui_pos': self.proxy.config.get(
-                    'video_library_ui_pos') or 'head'})
+                    'video_library_ui_pos') or 'head',
+                'hierarchy_folders': [
+                    self.proxy._hierarchy_folder_public(f)
+                    for f in
+                    self.proxy.hierarchy_folders()]})
+        elif path == '/settings/api/hierarchy-folders/diagnose':
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            try:
+                result = self.proxy.hierarchy_year_diagnosis(
+                    (query.get('id') or [''])[0] or None)
+            except ValueError as exc:
+                result = {'ok': False, 'error': str(exc)}
+            self.send_json(result)
+        elif path == '/settings/api/hierarchy-folders/icon':
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            folder = self.proxy.hierarchy_folder(
+                (query.get('id') or [''])[0])
+            icon_path = self.proxy.hierarchy_icon_path(
+                folder) if folder else None
+            if icon_path:
+                with open(icon_path, 'rb') as fh:
+                    data = fh.read()
+                dims = image_dimensions(data)
+                self.send_body(
+                    data, dims[0] if dims else 'image/png',
+                    extra={'Cache-Control':
+                           'private, max-age=3600'})
+            else:
+                self.send_body(b'', 'text/plain', status=404)
+        elif path == ('/settings/api/maintenance/'
+                      'hierarchy/icon'):
+            icon_path = self.proxy.hierarchy_icon_path()
+            if icon_path:
+                with open(icon_path, 'rb') as fh:
+                    data = fh.read()
+                dims = image_dimensions(data)
+                self.send_body(
+                    data, dims[0] if dims else 'image/png',
+                    extra={'Cache-Control':
+                           'private, max-age=3600'})
+            else:
+                self.send_body(b'', 'text/plain', status=404)
         elif path == '/settings/api/vfolders/icon':
             query = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query)
@@ -5600,6 +7708,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(b'cache cleared\n', 'text/plain; charset=utf-8')
         elif path == '/health':
             self.send_body(b'ok\n', 'text/plain; charset=utf-8')
+        elif re.fullmatch(
+                r'/hier-art/(album|artist|song)/[0-9]+\.jpg',
+                path):
+            match = re.fullmatch(
+                r'/hier-art/(album|artist|song)/([0-9]+)\.jpg',
+                path)
+            art = self.proxy.hierarchy_art(
+                match.group(1), int(match.group(2)))
+            if art:
+                self.send_body(art[0], art[1], extra={
+                    'Cache-Control': 'private, max-age=3600'})
+            else:
+                self.send_body(b'', 'text/plain', status=404)
         elif self.proxy.args.rewrite_media_urls and \
                 MEDIA_MD5_RE.match(path):
             self.proxy.serve_media(self, MEDIA_MD5_RE.match(path).group(1))
@@ -5666,6 +7787,59 @@ class Handler(BaseHTTPRequestHandler):
                     result = self.proxy.save_search_enabled(
                         json.loads(body or b'{}').get('enabled'))
                     self.send_json({'ok': True, **result})
+                    return
+                elif path == ('/settings/api/maintenance/'
+                              'hierarchy'):
+                    data = json.loads(body or b'{}')
+                    result = self.proxy.save_hierarchy(
+                        data.get('enabled'), data.get('levels'),
+                        data.get('dateadded_fallback'),
+                        data.get('path_fallback'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == ('/settings/api/maintenance/'
+                              'hierarchy/name'):
+                    data = json.loads(body or b'{}')
+                    result = self.proxy.save_hierarchy_name(
+                        data.get('name'))
+                    self.send_json(result)
+                    return
+                elif path == ('/settings/api/maintenance/'
+                              'hierarchy/icon'):
+                    data = json.loads(body or b'{}')
+                    result = self.proxy.set_hierarchy_icon(
+                        base64.b64decode(
+                            data.get('data_base64') or ''))
+                    self.send_json(result)
+                    return
+                elif path == ('/settings/api/maintenance/'
+                              'hierarchy/icon/delete'):
+                    result = self.proxy.delete_hierarchy_icon()
+                    self.send_json(result)
+                    return
+                elif path == '/settings/api/hierarchy-folders':
+                    data = json.loads(body or b'{}')
+                    result = self.proxy.save_hierarchy_folders(
+                        data.get('folders'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == ('/settings/api/'
+                              'hierarchy-folders/icon'):
+                    data = json.loads(body or b'{}')
+                    result = self.proxy.set_hierarchy_icon(
+                        base64.b64decode(
+                            data.get('data_base64') or ''),
+                        str(data.get('folder_id') or '')
+                        or None)
+                    self.send_json(result)
+                    return
+                elif path == ('/settings/api/'
+                              'hierarchy-folders/icon/delete'):
+                    data = json.loads(body or b'{}')
+                    result = self.proxy.delete_hierarchy_icon(
+                        str(data.get('folder_id') or '')
+                        or None)
+                    self.send_json(result)
                     return
                 elif path == '/settings/api/config/item':
                     data = json.loads(body or b'{}')
