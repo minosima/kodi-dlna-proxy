@@ -72,8 +72,21 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.23.0'
+VERSION = '0.23.1'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.23.1: playlist list in settings shows the
+# viewer inline under its row, 48x48 icons and
+# alternating row colours; file sizes moved into
+# the viewer panel.  Hierarchy album artist is
+# taken from the album artist, not a composer
+# credit (see playlist-view-inline4 note below).
+# playlist-view-inline4: hierarchy album containers
+# carry dc:creator/upnp:artist from the album
+# artist (album_artist), and artist lookups no
+# longer pick a Composer/Conductor role as the
+# representative name (name-order MIN over all
+# song_artist roles could surface the composer
+# as the artist in album/song listings).
 # prototype-hierarchy20: hierarchy/Search dc:date
 # is normalised to YYYY-MM-DD.  A year-only tag
 # (YYYY) reached fidata as-is and those songs
@@ -1796,6 +1809,31 @@ class Proxy:
                     data).decode('ascii')
         return result
 
+    def playlist_tbn_image(self, relative):
+        """Return (data, mime) for a playlist .tbn image.
+
+        Accepts either the .xsp path (its sibling .tbn is
+        served) or the .tbn path itself, so rows that have
+        only a .tbn can still show their icon.  The resolved
+        path must stay under the playlist base.
+        """
+        base = self.playlist_base()
+        path = os.path.realpath(os.path.join(base, relative))
+        if not path.startswith(base + os.sep):
+            raise ValueError('invalid playlist file')
+        if path.lower().endswith('.xsp'):
+            path = path[:-4] + '.tbn'
+        if (not path.lower().endswith('.tbn')
+                or not os.path.isfile(path)
+                or os.path.getsize(path) > 5 * 1024 * 1024):
+            raise ValueError('no tbn')
+        with open(path, 'rb') as fh:
+            data = fh.read()
+        dims = image_dimensions(data)
+        if not dims:
+            raise ValueError('no tbn')
+        return data, dims[0]
+
     def delete_playlist_file(self, relative):
         base = self.playlist_base()
         path = os.path.realpath(os.path.join(base, relative))
@@ -2508,10 +2546,26 @@ class Proxy:
                     ' AND EXISTS (SELECT 1 FROM role ro '
                     'WHERE ro.idRole=x.idRole AND '
                     f"ro.strRole LIKE '{role_name}%')")
-            return ("(SELECT COALESCE(MIN(ar.strArtist), '') "
+            elif 'idRole' in cols and 'role' in tables:
+                # A plain artist lookup must not surface
+                # a Composer/Conductor credit as the
+                # artist: song_artist carries every
+                # role, and name-order MIN over all of
+                # them could pick the composer.  Rows
+                # with no role (the main artist in
+                # Kodi's schema) stay eligible.
+                role_cond = (
+                    ' AND NOT EXISTS (SELECT 1 FROM role ro '
+                    'WHERE ro.idRole=x.idRole AND '
+                    "(ro.strRole LIKE 'Composer%' OR "
+                    "ro.strRole LIKE 'Conductor%'))")
+            order = ('x.iOrder, ar.strArtist'
+                     if 'iOrder' in cols else 'ar.strArtist')
+            return ("(SELECT COALESCE((SELECT ar.strArtist "
                     f'FROM {table} x JOIN artist ar '
                     'ON ar.idArtist=x.idArtist '
-                    f'WHERE {join_on}{role_cond})')
+                    f'WHERE {join_on}{role_cond} '
+                    f'ORDER BY {order} LIMIT 1), \'\'))')
         # Artist/composer/conductor/genre also follow the
         # first track, so an album is not split across
         # folders by per-song tags.  The per-song artist
@@ -3154,11 +3208,21 @@ class Proxy:
                     if field == 'album' else
                     'COUNT(DISTINCT CASE WHEN s.idAlbum > 0 '
                     'THEN s.idAlbum ELSE -s.idSong END)')
+                # Album containers carry the album
+                # artist (album_artist, credit roles
+                # excluded by artist_like) so clients
+                # do not derive the artist from a
+                # song credit such as the composer.
+                album_artist_expr = (
+                    exprs['albumartist']
+                    if field == 'album' else "''")
                 rows = conn.execute(
                     f'SELECT {expr}, {title_expr}, '
                     + count_expr + ', '
-                    'MIN(s.idAlbum) ' + base +
-                    f' GROUP BY {expr}, {title_expr} ' + order +
+                    f'MIN(s.idAlbum), {album_artist_expr} '
+                    + base +
+                    f' GROUP BY {expr}, {title_expr}, '
+                    f'{album_artist_expr} ' + order +
                     ' LIMIT ? OFFSET ?',
                     params + [limit, start]).fetchall()
                 # Artist-like rows get the artist's own art
@@ -3184,7 +3248,8 @@ class Proxy:
                         except Exception:
                             artist_ids = {}
                 containers = []
-                for value, title, child_count, rep_album in rows:
+                for (value, title, child_count, rep_album,
+                     album_artist) in rows:
                     value = '' if value is None else str(value)
                     label = (title if field == 'album' and title
                              else self._hierarchy_title(field, value))
@@ -3208,6 +3273,9 @@ class Proxy:
                             'object.container.album.musicAlbum'
                             if field == 'album' else
                             'object.container.storageFolder'),
+                        'artist': (album_artist or ''
+                                   if field == 'album'
+                                   else ''),
                         'art': art})
                 body = browse_response_body(
                     self._container_didl(containers),
@@ -3320,6 +3388,14 @@ class Proxy:
                 '<upnp:class>'
                 f'{html.escape(c.get("class") or "object.container.storageFolder")}'
                 '</upnp:class>')
+            if c.get('artist'):
+                parts.append(
+                    '<dc:creator>'
+                    f'{html.escape(c["artist"])}'
+                    '</dc:creator>'
+                    '<upnp:artist>'
+                    f'{html.escape(c["artist"])}'
+                    '</upnp:artist>')
             if c.get('art'):
                 parts.append('<upnp:albumArtURI>'
                              f'{html.escape(c["art"])}'
@@ -4889,22 +4965,71 @@ class Proxy:
                 total = conn.execute(
                     'SELECT COUNT(DISTINCT al.idAlbum) ' + base,
                     params).fetchone()[0]
+                # Album artist for the container, as
+                # in the hierarchy album level.
+                aa_expr = "''"
+                if 'album_artist' in tables and \
+                        'artist' in tables:
+                    aa_cols = {row[1] for row in
+                               conn.execute(
+                                   'PRAGMA table_info'
+                                   '(album_artist)')}
+                    aa_role = ''
+                    if 'idRole' in aa_cols and \
+                            'role' in tables:
+                        aa_role = (
+                            ' AND NOT EXISTS (SELECT 1 '
+                            'FROM role ro '
+                            'WHERE ro.idRole=x.idRole AND '
+                            "(ro.strRole LIKE 'Composer%' "
+                            'OR ro.strRole LIKE '
+                            "'Conductor%'))")
+                    aa_order = ('x.iOrder, ar.strArtist'
+                                if 'iOrder' in aa_cols
+                                else 'ar.strArtist')
+                    aa_expr = (
+                        '(SELECT COALESCE((SELECT '
+                        'ar.strArtist FROM album_artist x '
+                        'JOIN artist ar '
+                        'ON ar.idArtist=x.idArtist '
+                        'WHERE x.idAlbum=al.idAlbum'
+                        f'{aa_role} ORDER BY {aa_order} '
+                        "LIMIT 1), ''))")
                 rows = conn.execute(
                     'SELECT al.idAlbum, al.strAlbum, '
-                    'COUNT(DISTINCT s.idSong) ' + base +
-                    ' GROUP BY al.idAlbum, al.strAlbum '
+                    f'COUNT(DISTINCT s.idSong), {aa_expr} '
+                    + base +
+                    ' GROUP BY al.idAlbum, al.strAlbum, '
+                    f'{aa_expr} '
                     'ORDER BY al.strAlbum LIMIT ? OFFSET ?',
                     params + [count, start]).fetchall()
                 return ([{'id_album': r[0], 'album': r[1] or '',
-                           'child_count': r[2]} for r in rows],
+                           'child_count': r[2],
+                           'artist': r[3] or ''}
+                          for r in rows],
                         total, 'container')
             artist_expr = "''"
             if 'song_artist' in tables:
+                # Exclude Composer/Conductor credits
+                # from the song artist display, as in
+                # the hierarchy artist lookup: they
+                # are credits, not the performing
+                # artist a client should show.
+                sa_cols = {row[1] for row in conn.execute(
+                    'PRAGMA table_info(song_artist)')}
+                role_cond = ''
+                if 'idRole' in sa_cols and 'role' in tables:
+                    role_cond = (
+                        ' AND NOT EXISTS (SELECT 1 '
+                        'FROM role ro '
+                        'WHERE ro.idRole=sa.idRole AND '
+                        "(ro.strRole LIKE 'Composer%' OR "
+                        "ro.strRole LIKE 'Conductor%'))")
                 artist_expr = (
                     "(SELECT GROUP_CONCAT(ar.strArtist, ', ') "
                     'FROM song_artist sa JOIN artist ar '
                     'ON ar.idArtist=sa.idArtist '
-                    'WHERE sa.idSong=s.idSong)')
+                    f'WHERE sa.idSong=s.idSong{role_cond})')
             extra = ''
             if 'iTrack' in song_cols:
                 extra += ', s.iTrack'
@@ -4979,6 +5104,13 @@ class Proxy:
                     '</dc:title>'
                     '<upnp:class>object.container.album.musicAlbum'
                     '</upnp:class>'
+                    + (('<dc:creator>'
+                        + html.escape(row['artist'])
+                        + '</dc:creator>'
+                        '<upnp:artist>'
+                        + html.escape(row['artist'])
+                        + '</upnp:artist>')
+                       if row.get('artist') else '')
                     + (('<upnp:albumArtURI>'
                         + html.escape(row['art'])
                         + '</upnp:albumArtURI>')
@@ -5671,6 +5803,17 @@ input[type=text]{width:70%;padding:.45em;background:#0d2733;color:#e6f2f5;
 border:1px solid #2b7f96;border-radius:.35em}
 input[type=file]{color:#e6f2f5}
 .entry{display:flex;gap:.4em;align-items:center;margin:.3em 0}
+.playlist-row{margin:0;padding:.35em .5em;border-radius:.4em}
+.playlist-row-even{background:#0a1f29}
+.playlist-row-odd{background:#12303d}
+.playlist-row-icon{width:48px;height:48px;object-fit:contain;
+flex:0 0 48px;border-radius:.3em}
+.playlist-row-icon-empty{display:inline-block;background:#07151c;
+border:1px solid #1d5b6b;box-sizing:border-box}
+.playlist-row-name{flex:1 1 8em;min-width:0;overflow-wrap:anywhere}
+#playlistViewer{display:block;margin:.4em 0 .8em}
+#playlistViewer .viewer{overflow-wrap:anywhere}
+#playlistViewer pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .hierarchy-card{display:block;border:1px solid #2b7f96;border-radius:.5em;padding:.8em 1em;margin:.8em 0;background:#0a1f29}
 .hierarchy-card p{margin:.5em 0;line-height:1.6}
 .entry input{flex:1}.crumb button{font-weight:bold}
@@ -7267,14 +7410,28 @@ async function deletePlaylistPaths(paths,label){
  }
  msg('削除しました: '+label);loadPlaylistFiles();
 }
-async function viewPlaylist(path){
- const box=$('playlistViewer');box.textContent='読み込み中…';
+let openPlaylistViewPath=null;
+function closePlaylistViewer(){
+ const box=$('playlistViewer');if(box)box.innerHTML='';
+ openPlaylistViewPath=null;
+ document.querySelectorAll('.playlist-view-btn').forEach(b=>{b.textContent='表示';});
+}
+async function viewPlaylist(path,rowEl,btn,sizes){
+ let box=$('playlistViewer');
+ if(!box){box=document.createElement('div');box.id='playlistViewer';}
+ if(openPlaylistViewPath===path){closePlaylistViewer();return;}
+ closePlaylistViewer();
+ openPlaylistViewPath=path;
+ if(btn)btn.textContent='閉じる';
+ if(rowEl&&rowEl.parentNode)rowEl.parentNode.insertBefore(box,rowEl.nextSibling);
+ box.textContent='読み込み中…';
  try{
   const data=await fetchJson('/settings/api/playlists/view?path='+encodeURIComponent(path));
   if(data.error){box.textContent='表示失敗: '+data.error;return;}
   box.innerHTML='';
   const panel=document.createElement('div');panel.className='viewer';
   const title=document.createElement('h3');title.textContent=data.path;panel.appendChild(title);
+  if(sizes){const sizeLine=document.createElement('p');sizeLine.className='note';sizeLine.textContent=sizes;panel.appendChild(sizeLine);}
   if(data.tbn_base64){
    const img=document.createElement('img');
    img.src='data:'+data.tbn_mime+';base64,'+data.tbn_base64;
@@ -7307,12 +7464,13 @@ async function viewPlaylist(path){
   const rawTitle=document.createElement('p');rawTitle.textContent='原文（.xsp）';panel.appendChild(rawTitle);
   const raw=document.createElement('pre');raw.textContent=data.content;panel.appendChild(raw);
   const close=document.createElement('button');close.textContent='閉じる';
-  close.onclick=()=>{box.innerHTML='';};panel.appendChild(close);
+  close.onclick=()=>{closePlaylistViewer();};panel.appendChild(close);
   box.appendChild(panel);
   panel.scrollIntoView({behavior:'smooth',block:'nearest'});
  }catch(e){box.textContent='表示失敗: '+e;}
 }
 async function loadPlaylistFiles(){
+ closePlaylistViewer();
  const box=$('playlistFiles');box.textContent='読み込み中…';
  try{
   const data=await fetchJson('/settings/api/playlists');box.innerHTML='';
@@ -7323,12 +7481,25 @@ async function loadPlaylistFiles(){
    groups[key]=groups[key]||{};
    if(/\\.xsp$/i.test(f.path))groups[key].xsp=f;else groups[key].tbn=f;
   });
-  Object.keys(groups).sort().forEach(key=>{
-   const g=groups[key];const d=document.createElement('div');d.className='entry';
+  Object.keys(groups).sort().forEach((key,index)=>{
+   const g=groups[key];const d=document.createElement('div');
+   d.className='entry playlist-row '+(index%2?'playlist-row-odd':'playlist-row-even');
    const sizes=[g.xsp?'xsp '+g.xsp.size+' bytes':null,g.tbn?'tbn '+g.tbn.size+' bytes':null].filter(Boolean).join(' / ');
-   d.appendChild(document.createTextNode(key+' ('+sizes+')'));
-   const view=document.createElement('button');view.textContent='表示';
-   view.disabled=!g.xsp;view.onclick=()=>viewPlaylist(g.xsp.path);
+   if(g.tbn){
+    const icon=document.createElement('img');icon.className='playlist-row-icon';icon.alt='';
+    icon.width=48;icon.height=48;icon.loading='lazy';
+    icon.src='/settings/api/playlists/tbn?path='+encodeURIComponent(g.tbn.path)+'&v='+g.tbn.size;
+    icon.onerror=()=>{icon.style.visibility='hidden';};
+    d.appendChild(icon);
+   }else{
+    const empty=document.createElement('span');
+    empty.className='playlist-row-icon playlist-row-icon-empty';
+    d.appendChild(empty);
+   }
+   const name=document.createElement('span');name.className='playlist-row-name';
+   name.textContent=key;d.appendChild(name);
+   const view=document.createElement('button');view.textContent='表示';view.className='playlist-view-btn';
+   view.disabled=!g.xsp;view.onclick=()=>viewPlaylist(g.xsp.path,d,view,sizes);
    d.appendChild(view);
    [['xsp削除',g.xsp?[g.xsp.path]:null],['tbn削除',g.tbn?[g.tbn.path]:null],['両方削除',[g.xsp,g.tbn].filter(Boolean).map(f=>f.path)]].forEach(([label,paths])=>{
     const b=document.createElement('button');b.textContent=label;b.className='danger';b.disabled=!paths||!paths.length;
@@ -7639,12 +7810,10 @@ class Handler(BaseHTTPRequestHandler):
                 urllib.parse.urlparse(self.path).query)
             relative = (query.get('path') or [''])[0]
             try:
-                viewed = self.proxy.view_playlist_file(relative)
-                if not viewed.get('tbn_base64'):
-                    raise ValueError('no tbn')
+                data, mime = self.proxy.playlist_tbn_image(
+                    relative)
                 self.send_body(
-                    base64.b64decode(viewed['tbn_base64']),
-                    viewed['tbn_mime'],
+                    data, mime,
                     extra={'Cache-Control':
                            'private, max-age=3600'})
             except Exception:
