@@ -72,14 +72,15 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.23.1'
+VERSION = '0.23.2'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
-# v0.23.1: playlist list in settings shows the
-# viewer inline under its row, 48x48 icons and
-# alternating row colours; file sizes moved into
-# the viewer panel.  Hierarchy album artist is
-# taken from the album artist, not a composer
-# credit (see playlist-view-inline4 note below).
+# v0.23.2: smart-playlist backup/restore also
+# carries hierarchy folders (settings, icons and
+# root-menu position); older backup zips without
+# them still restore, leaving hierarchy folders
+# unchanged.  After a restore the settings page
+# reloads itself (no F5 needed; the reload can
+# take around 20 seconds).
 # playlist-view-inline4: hierarchy album containers
 # carry dc:creator/upnp:artist from the album
 # artist (album_artist), and artist lookups no
@@ -1847,6 +1848,15 @@ class Proxy:
         self._invalidate_playlist_caches('deleted')
         return {'deleted': os.path.relpath(path, base)}
 
+    # Hierarchy-folder settings ride along in the
+    # playlist backup zip under this prefix, so old
+    # versions simply ignore them (they only restore
+    # .xsp/.tbn) and old zips without them still
+    # restore as before.
+    HIERARCHY_BACKUP_PREFIX = 'kodi-dlna-proxy/'
+    HIERARCHY_BACKUP_JSON = (HIERARCHY_BACKUP_PREFIX
+                             + 'hierarchy-folders.json')
+
     def playlist_backup_zip(self):
         base = self.playlist_base()
         buffer = io.BytesIO()
@@ -1854,20 +1864,151 @@ class Proxy:
             for item in self.playlist_files():
                 archive.write(os.path.join(base, item['path']),
                               item['path'])
+            folders = self.hierarchy_folders()
+            payload = {
+                'version': 1,
+                'hierarchy_folders': folders,
+                'root_order': list(
+                    self.config.get('root_order') or []),
+            }
+            archive.writestr(
+                self.HIERARCHY_BACKUP_JSON,
+                json.dumps(payload, ensure_ascii=False,
+                           indent=1))
+            icon_dir = os.path.join(
+                os.path.dirname(self.config_path),
+                'hierarchy-icons')
+            written = set()
+            for folder in folders:
+                icon = folder.get('icon_file') or ''
+                if not icon or icon in written:
+                    continue
+                path = os.path.join(icon_dir, icon)
+                if os.path.isfile(path):
+                    archive.write(
+                        path,
+                        self.HIERARCHY_BACKUP_PREFIX
+                        + 'hierarchy-icons/' + icon)
+                    written.add(icon)
         return buffer.getvalue()
+
+    def _restore_hierarchy_backup(self, payload, icons):
+        """Replace only the hierarchy-folder part of
+        the config from a backup payload; every other
+        setting is left untouched."""
+        if not isinstance(payload, dict):
+            raise ValueError('invalid hierarchy backup')
+        raw = payload.get('hierarchy_folders')
+        if not isinstance(raw, list):
+            raise ValueError('invalid hierarchy backup')
+        # Validate/clean through the same rules as a
+        # config load by staging the raw list.
+        with self.config_lock:
+            previous = self.config.get('hierarchy_folders')
+            self.config['hierarchy_folders'] = raw[:32]
+            try:
+                folders = self.hierarchy_folders()
+            finally:
+                self.config['hierarchy_folders'] = previous
+            # Write icon files first (names already
+            # validated by the caller).
+            icon_dir = os.path.join(
+                os.path.dirname(self.config_path),
+                'hierarchy-icons')
+            if icons:
+                os.makedirs(icon_dir, exist_ok=True)
+                for name, content in icons.items():
+                    dest = os.path.join(icon_dir, name)
+                    tmp = dest + '.tmp'
+                    with open(tmp, 'wb') as fh:
+                        fh.write(content)
+                    os.replace(tmp, dest)
+            # A folder whose icon is not in the backup
+            # keeps no icon rather than a stale file.
+            for folder in folders:
+                icon = folder.get('icon_file') or ''
+                if icon and icon not in icons and not \
+                        os.path.isfile(os.path.join(
+                            icon_dir, icon)):
+                    folder['icon_file'] = ''
+            self.config['hierarchy_folders'] = folders
+            self._sync_legacy_hierarchy(folders)
+            # Merge root_order: keep the backup order
+            # for hierarchy folders and for entries
+            # still present, append anything current
+            # that the backup did not know.
+            backup_order = payload.get('root_order')
+            if isinstance(backup_order, list):
+                current = list(
+                    self.config.get('root_order') or [])
+                valid_ids = {f['id'] for f in folders}
+                merged = []
+                for key in backup_order:
+                    key = str(key)[:128]
+                    if key in merged:
+                        continue
+                    if key == 'hierarchy' or \
+                            key.startswith('hierarchy:'):
+                        fid = key.split(':', 1)[1] \
+                            if ':' in key else 'main'
+                        if fid in valid_ids:
+                            merged.append(
+                                'hierarchy:' + fid)
+                    elif key in current:
+                        merged.append(key)
+                for key in current:
+                    if key == 'hierarchy' or \
+                            str(key).startswith(
+                                'hierarchy:'):
+                        continue
+                    if key not in merged:
+                        merged.append(key)
+                self.config['root_order'] = merged
+            self._save_config()
+            if hasattr(self, '_hierarchy_cache'):
+                self._hierarchy_cache.clear()
+            if hasattr(self, '_hierarchy_scope_cache'):
+                self._hierarchy_scope_cache.clear()
+        log(f'settings: hierarchy folders restored '
+            f'count={len(folders)}')
+        return len(folders)
 
     def restore_playlist_zip(self, data):
         if len(data) > 100 * 1024 * 1024:
             raise ValueError('zip too large')
         base = self.playlist_base()
         restored = []
+        hierarchy_payload = None
+        hierarchy_icons = {}
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             for info in archive.infolist():
                 name = info.filename.replace('\\', '/').strip('/')
                 parts = [part for part in name.split('/') if part]
-                if (info.is_dir() or not parts
-                        or any(part in ('.', '..') for part in parts)
-                        or not name.lower().endswith(('.xsp', '.tbn'))):
+                if info.is_dir() or not parts or any(
+                        part in ('.', '..') for part in parts):
+                    continue
+                if name == self.HIERARCHY_BACKUP_JSON:
+                    if info.file_size > 1024 * 1024:
+                        raise ValueError(
+                            'hierarchy backup too large')
+                    hierarchy_payload = json.loads(
+                        archive.read(info).decode('utf-8'))
+                    continue
+                icon_prefix = (self.HIERARCHY_BACKUP_PREFIX
+                               + 'hierarchy-icons/')
+                if name.startswith(icon_prefix):
+                    icon_name = name[len(icon_prefix):]
+                    if not re.fullmatch(
+                            r'[A-Za-z0-9_-]+\.(png|jpg)',
+                            icon_name):
+                        continue
+                    if info.file_size > 10 * 1024 * 1024:
+                        raise ValueError(
+                            'file in zip too large')
+                    hierarchy_icons[icon_name] = \
+                        archive.read(info)
+                    continue
+                if not name.lower().endswith(('.xsp', '.tbn')):
                     continue
                 if info.file_size > 10 * 1024 * 1024:
                     raise ValueError('file in zip too large')
@@ -1881,9 +2022,16 @@ class Proxy:
                     fh.write(content)
                 os.replace(tmp, dest)
                 restored.append(os.path.relpath(dest, base))
+        hierarchy_count = None
+        if hierarchy_payload is not None:
+            hierarchy_count = self._restore_hierarchy_backup(
+                hierarchy_payload, hierarchy_icons)
         log(f'settings: restored {len(restored)} playlist files')
         self._invalidate_playlist_caches('restored')
-        return {'restored': restored}
+        result = {'restored': restored}
+        if hierarchy_count is not None:
+            result['hierarchy_folders'] = hierarchy_count
+        return result
 
     def restore_playlist_files(self, data):
         subfolder = str(data.get('subfolder') or 'smart').strip().strip('/')
@@ -6004,6 +6152,7 @@ input[type=number]{width:100%;box-sizing:border-box}
 <h2>Kodi側プレイリスト一覧</h2>
 <p><button onclick="loadPlaylistFiles()">一覧を更新</button>
 <a href="/settings/api/playlists/backup.zip"><button type="button">一括バックアップ（zip）</button></a></p>
+<p class="note">一括バックアップ（zip）には、スマートプレイリスト（.xsp / .tbn）に加えて、階層フォルダの設定（名前・段・アイコン・絞り込み等）とルートメニューでの位置も含まれます。リストアすると階層フォルダも戻ります。階層フォルダを含まない旧形式のzipもリストアできます。</p>
 <p>リストア用zip: <input type="file" id="restoreZip" accept=".zip,application/zip">
 <button onclick="restorePlaylists()">リストア</button></p>
 <div id="playlistDrop" style="border:2px dashed #35c4d8;border-radius:.5em;padding:1.2em;text-align:center;margin:.8em 0">
@@ -7521,8 +7670,8 @@ async function restoreDroppedFiles(fileList){
  }
  const r=await fetch('/settings/api/playlists/restore-files',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subfolder:$('playlistSubfolder').value.trim()||'smart',files:payload})});
  const result=await r.json().catch(()=>({}));
- msg(r.ok?'リストアしました: '+((result.restored||[]).join(', ')):'リストアに失敗しました: '+(result.error||r.status));
- loadPlaylistFiles();
+ if(r.ok){await refreshAfterRestore('リストアしました: '+((result.restored||[]).join(', ')));}
+ else{msg('リストアに失敗しました: '+(result.error||r.status));loadPlaylistFiles();}
 }
 function setupPlaylistDrop(){
  const zone=$('playlistDrop');if(!zone||zone.dataset.ready)return;zone.dataset.ready='1';
@@ -7532,11 +7681,23 @@ function setupPlaylistDrop(){
 }
 async function restorePlaylists(){
  const f=$('restoreZip').files&&$('restoreZip').files[0];if(!f){msg('リストア用zipを選んでください');return;}
- if(!confirm('zip内の .xsp / .tbn をKodi側へリストアします。同名ファイルは上書きされます。よろしいですか？'))return;
+ if(!confirm('zip内の .xsp / .tbn をKodi側へリストアします。階層フォルダの設定が含まれている場合は、階層フォルダもリストアされます。同名ファイルと階層フォルダ設定は上書きされます。よろしいですか？'))return;
  const r=await fetch('/settings/api/playlists/restore',{method:'POST',body:f});
  const result=await r.json().catch(()=>({}));
- msg(r.ok?'リストアしました: '+((result.restored||[]).length)+'件':'リストアに失敗しました: '+(result.error||r.status));
- loadPlaylistFiles();
+ if(r.ok){await refreshAfterRestore('リストアしました: '+((result.restored||[]).length)+'件'+(result.hierarchy_folders!=null?'、階層フォルダ '+result.hierarchy_folders+'件':''));}
+ else{msg('リストアに失敗しました: '+(result.error||r.status));loadPlaylistFiles();}
+}
+async function refreshAfterRestore(message){
+ // Restore changes hierarchy folders, root order and the
+ // playlist files; the settings page otherwise keeps
+ // showing the pre-restore state until a manual F5.
+ // Reload the config (hierarchy folders), the root-menu
+ // tree and the playlist list in place, keeping the
+ // current tab.
+ await load();
+ try{await loadVirtualFolders();}catch(e){}
+ await loadPlaylistFiles();
+ msg(message);
 }
 load();
 try{addRule();setupPlaylistDrop();setupImageDrop();imgConvLast=imgConvSnapshot();imgConvButtons();['imgWidth','imgHeight','imgFormat','imgQuality'].forEach(id=>$(id).addEventListener('change',imgConvChanged));const tool=$('tab-tool');['input','change','click'].forEach(ev=>tool.addEventListener(ev,()=>setTimeout(updatePlaylistPreview,0)));updatePlaylistPreview();setupDropFrame($('iconDrop'),uploadIconFile);}catch(e){msg('KODIツール初期化エラー: '+e);}
