@@ -310,6 +310,27 @@ Kodi 宛 URL のままなので、プロキシ経由で作り直してくださ�
 サーバー名、アイコン、ルートメニューは、必要に応じて
 `http://【RaspberryPiの固定化したIPアドレス】:8200/settings` で設定します。
 
+## 更新
+
+新しい版が出たら、Git から取得してスクリプトを配置し直し、
+サービスを再起動します。
+
+```sh
+cd ~
+git clone https://github.com/minosima/kodi-dlna-proxy.git kodi-dlna-proxy-git  # 初回のみ
+cd ~/kodi-dlna-proxy-git
+git pull
+cp ~/kodi-dlna-proxy.py ~/kodi-dlna-proxy.py.bak
+cp kodi-dlna-proxy.py ~/kodi-dlna-proxy.py
+sudo systemctl restart kodi-dlna-proxy
+systemctl is-active kodi-dlna-proxy
+```
+
+設定ファイルは `~/.config/kodi-dlna-proxy/` に別にあるので、
+スクリプトを差し替えても設定は残ります。戻す場合は、
+バックアップ（`~/kodi-dlna-proxy.py.bak`）を
+`~/kodi-dlna-proxy.py` に戻して再起動します。
+
 ## 詳細手順
 
 ### 1. スクリプトを置いて手動起動で確認する
