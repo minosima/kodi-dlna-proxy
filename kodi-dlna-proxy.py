@@ -72,8 +72,16 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.23.2'
+VERSION = '0.24.0'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.24.0: settings UI can be switched between
+# Japanese (default) and English (config
+# ui_language).  In English mode the smart
+# playlist tool takes direct input only (no
+# kana/romaji variant generation), and default
+# DLNA names (hierarchy folders, decades,
+# unknown, unclassified) follow the language;
+# names the user saved are left unchanged.
 # v0.23.2: smart-playlist backup/restore also
 # carries hierarchy folders (settings, icons and
 # root-menu position); older backup zips without
@@ -935,6 +943,7 @@ class Proxy:
                        'filter_didl_mode': 'filter1',
                        'gzip_didl_mode': 'off',
                        'search_enabled': True,
+                       'ui_language': 'ja',
                        'hierarchy_enabled': True,
                        'hierarchy_levels': ['decade',
                                             'albumartist',
@@ -2201,6 +2210,20 @@ class Proxy:
         log(f"settings: search enabled={bool(enabled)}")
         return {'search_enabled': bool(enabled)}
 
+    def ui_language(self):
+        lang = str(self.config.get('ui_language') or 'ja')
+        return lang if lang in ('ja', 'en') else 'ja'
+
+    def save_ui_language(self, language):
+        lang = str(language or 'ja')
+        if lang not in ('ja', 'en'):
+            raise ValueError('unsupported language')
+        with self.config_lock:
+            self.config['ui_language'] = lang
+            self._save_config()
+        log(f'settings: ui language={lang}')
+        return {'ui_language': lang}
+
     # ------------------------------------------- tag hierarchy (prototype)
 
     HIERARCHY_FIELDS = ('origdecade', 'decade', 'origyear', 'year',
@@ -2514,16 +2537,24 @@ class Proxy:
 
     def _hierarchy_title(self, field, value):
         if value == '':
-            return '不明'
+            return ('Unknown' if self.ui_language() == 'en'
+                    else '不明')
         if field in ('decade', 'origdecade', 'year', 'origyear'):
             # Fallback years carry a source suffix in the
             # value ('a' = dateAdded, 'p' = path) so the
             # folder name shows it is not a release year.
             suffix = ''
+            en = self.ui_language() == 'en'
             if value[-1:] == 'a':
-                value, suffix = value[:-1], '（追加日）'
+                value = value[:-1]
+                suffix = (' (date added)' if en
+                          else '（追加日）')
             elif value[-1:] == 'p':
-                value, suffix = value[:-1], '（パス）'
+                value = value[:-1]
+                suffix = ' (path)' if en else '（パス）'
+            if en:
+                unit = 's' if field.endswith('decade') else ''
+                return f'{value}{unit}{suffix}'
             unit = '年代' if field.endswith('decade') else '年'
             return f'{value}{unit}{suffix}'
         return value
@@ -2936,13 +2967,15 @@ class Proxy:
     def hierarchy_display_name(self, folder=None):
         if folder is None:
             folder = self.hierarchy_folder()
+        en = self.ui_language() == 'en'
         if folder is None:
-            return '年代別'
+            return 'By Decade' if en else '年代別'
         name = str(folder.get('name') or '').strip()[:128]
         if name:
             return name
-        return ('年代別' if folder.get('id') == 'main'
-                else '階層フォルダ')
+        if folder.get('id') == 'main':
+            return 'By Decade' if en else '年代別'
+        return 'Hierarchy Folder' if en else '階層フォルダ'
 
     def save_hierarchy_name(self, name, folder_id=None):
         folders = self.hierarchy_folders()
@@ -3415,7 +3448,9 @@ class Proxy:
                             path + [[field, value]],
                             folder['id']),
                         'parent': object_id,
-                        'title': label or '不明',
+                        'title': label or ('Unknown'
+                                           if self.ui_language() == 'en'
+                                           else '不明'),
                         'child_count': child_count,
                         'class': (
                             'object.container.album.musicAlbum'
@@ -4059,7 +4094,9 @@ class Proxy:
                 else:
                     containers.append({
                         'id': 'proxy:vfolder:unclassified',
-                        'title': '未分類',
+                        'title': ('Unclassified'
+                              if self.ui_language() == 'en'
+                              else '未分類'),
                         'art': self._entry_art({}, host)})
             elif kind == 'hierarchy':
                 containers.append({
@@ -4104,7 +4141,9 @@ class Proxy:
                          'art': self._entry_art({}, host)}
         elif object_id.startswith('proxy:vfolder:'):
             folder_id = object_id.rsplit(':', 1)[1]
-            title = '未分類'
+            title = ('Unclassified'
+                     if self.ui_language() == 'en'
+                     else '未分類')
             for folder in self.virtual_folders():
                 if folder['id'] == folder_id:
                     title = folder['name']
@@ -6053,6 +6092,8 @@ input[type=number]{width:100%;box-sizing:border-box}
 #tab-tool .rule-head{grid-template-columns:1fr}}
 </style></head><body>
 <h1>Kodi DLNA Proxy 設定</h1>
+<p>言語 / Language: <select id="uiLanguage" onchange="changeUiLanguage(this.value)">
+<option value="ja">日本語</option><option value="en">English</option></select></p>
 <p id="msg"></p>
 <p class="tabs"><button class="tabbtn active" id="tabbtn-main" onclick="showTab('main')">サーバー</button>
 <button class="tabbtn" id="tabbtn-cache" onclick="showTab('cache')">プロキシキャッシュ設定</button>
@@ -6280,10 +6321,462 @@ input[type=number]{width:100%;box-sizing:border-box}
 window.addEventListener('error',e=>{const m=document.getElementById('msg');if(m)m.textContent='画面エラー: '+e.message;});
 let entries=[], pinned=[], stack=[{id:'0',title:'Kodi ルート'}], stack2=[{id:'0',title:'Kodi ルート'}], pickerData=null, picker2Data=null;
 let picker2Loaded=false;
-function showTab(name){document.querySelectorAll('.tab').forEach(e=>e.classList.remove('active'));document.querySelectorAll('.tabbtn').forEach(e=>e.classList.remove('active'));$('tab-'+name).classList.add('active');$('tabbtn-'+name).classList.add('active');if(name==='cache'&&!picker2Loaded){picker2Loaded=true;showPicker2();}if(name==='tool')loadPlaylistFiles();if(name==='vfolder')loadVirtualFolders();}
+function showTab(name){try{sessionStorage.setItem('kodiProxyTab',name);}catch(e){}document.querySelectorAll('.tab').forEach(e=>e.classList.remove('active'));document.querySelectorAll('.tabbtn').forEach(e=>e.classList.remove('active'));$('tab-'+name).classList.add('active');$('tabbtn-'+name).classList.add('active');if(name==='cache'&&!picker2Loaded){picker2Loaded=true;showPicker2();}if(name==='tool')loadPlaylistFiles();if(name==='vfolder')loadVirtualFolders();}
 const $=id=>document.getElementById(id);
+
+let uiLanguage='__UI_LANGUAGE__';
+if(uiLanguage!=='en')uiLanguage='ja';
+const I18N_EN={
+
+ " のコピー": " (copy)",
+ " 有効/無効 ": " Enabled/disabled ",
+ " 確認中…": " Checking…",
+ " 選択すると、そのプレイリストに含まれるアルバムだけを対象に階層表示します（曲単位の場合はその曲のアルバム全体）。ランダム・上限のあるプレイリストは開くたびに中身が変わる場合があります。保存で反映します。": " If selected, only albums included in that playlist are shown in the hierarchy (for song-based playlists, the whole album of each song). Playlists with random order or a limit may have different contents each time they are opened. Applied when saved.",
+ "(変更する場合のみ入力)": "(enter only to change)",
+ "(空欄で既定名)": "(leave blank for the default name)",
+ "1. 音楽設定": "1. Music Settings",
+ "1.5 画像変換設定": "1.5 Image Conversion Settings",
+ "2. 絞り込みルール": "2. Filter Rules",
+ "3. 表示順序と制限": "3. Sort Order and Limit",
+ "DIDL Filter制限": "DIDL Filter Limit",
+ "DIDL Filter制限モードを保存しました（即時反映）": "DIDL Filter limit mode saved (applied immediately)",
+ "DIDL圧縮": "DIDL compression",
+ "DIDL圧縮モードを保存しました（即時反映）": "DIDL compression mode saved (applied immediately)",
+ "DIDL圧縮（gzip）": "DIDL Compression (gzip)",
+ "DLNAクライアントの検索（ContentDirectory Search）に、プロキシがKodiの音楽DB（MyMusic*.db）を読み取り専用で引いて応答します。曲名・アーティスト・アルバム・ジャンルの部分一致検索に対応します。検索が来たかどうかはプロキシのログに Search として残ります（検索語も記録されます）。変更は即時反映され、再起動は不要です。無効にすると検索できないサーバーとして振る舞います。": "The proxy responds to DLNA client searches (ContentDirectory Search) by querying Kodi's music database (MyMusic*.db) read-only. It supports partial-match search on song title, artist, album, and genre. Whether a search arrived is recorded in the proxy log as Search (the search term is also recorded). Changes take effect immediately; no restart is needed. When disabled, it behaves as a server that does not support search.",
+ "Filter制限": "Filter limit",
+ "IPv6対応": "IPv6 Support",
+ "IPv6対応を有効にする（変更後はプロキシ再起動が必要）": "Enable IPv6 support (proxy restart required after changing)",
+ "KODIを再起動": "Restart KODI",
+ "KODIアドオン実行": "Run KODI Add-ons",
+ "KODIツール": "KODI Tools",
+ "KODI再起動": "Restart KODI",
+ "KODI画像キャッシュを削除": "Delete the KODI Image Cache",
+ "KODI画像キャッシュ削除": "Delete KODI Image Cache",
+ "Kodi DLNA Proxy 設定": "Kodi DLNA Proxy Settings",
+ "Kodi ルート": "Kodi Root",
+ "KodiのWebサーバー（JSON-RPC）が有効な環境でのみ使えます。実行可能なアドオン一覧を取得して最大3件まで登録し、ここから実行できます。ライブラリ更新など、Kodi側で実行しているアドオンの起動に使ってください。": "This can only be used when Kodi's web server (JSON-RPC) is enabled. It fetches the list of runnable add-ons, lets you register up to 3 of them, and run them from here. Use it to start add-ons that run on the Kodi side, such as library updates.",
+ "Kodiへ保存": "Save to Kodi",
+ "Kodiを再起動しています… ": "Restarting Kodi… ",
+ "Kodiを再起動します。再起動中は再生と閲覧が止まります。Kodiの終了待ちで3分ほどかかる場合があります。よろしいですか？": "Kodi will be restarted. Playback and browsing will stop during the restart. Waiting for Kodi to exit may take about 3 minutes. Are you sure?",
+ "Kodi側プレイリスト一覧": "Playlists on Kodi",
+ "Kodi再起動を開始できませんでした": "Could not start the Kodi restart",
+ "Kodi標準のプレイリストフォルダ配下。対象はこのフォルダ内のスマートプレイリストのみです": "Under Kodi's standard playlist folder. Only smart playlists in this folder are targeted",
+ "PNG/JPEG、正方形推奨。DLNAクライアントアプリ（fidata等）への反映には、サーバーの再選択やアプリの再起動が必要な場合があります。": "PNG/JPEG; square recommended. For the change to appear in DLNA client apps (such as fidata), you may need to re-select the server or restart the app.",
+ "Raspberry Piを再起動します。再起動中はKodiとプロキシも停止し、再生と閲覧はできなくなります。起動後は自動で復帰します。": "Restarts the Raspberry Pi. Kodi and the proxy also stop during the restart, and playback and browsing become unavailable. It recovers automatically after booting.",
+ "systemdのユーザーサービス kodi.service がある環境でのみ使えます。プロキシからKodiを直接起動するのではなく、サービス経由で再起動するため二重起動にはなりません。そのサービスが無い環境では、Kodiの再起動は各環境の方法で行ってください。再起動中は再生と閲覧が止まります。Kodiの終了待ちで3分ほどかかる場合があります。": "This can only be used in environments where the systemd user service kodi.service exists. Kodi is restarted via the service rather than being started directly from the proxy, so it will not be started twice. In environments without that service, restart Kodi by whatever method suits your environment. Playback and browsing stop during the restart. Waiting for Kodi to exit may take about 3 minutes.",
+ "xspのみ、tbnのみ、両方同時に対応します。保存先は上のダミーフォルダです。": "Supports xsp only, tbn only, or both together. Files are saved to the dummy folder above.",
+ "」の自動展開を外しました（即時反映）": "\\" auto-expand removed (applied immediately)",
+ "」の配下を自動展開します（即時反映）": "\\" contents will be auto-expanded (applied immediately)",
+ "」を削除しますか？（保存で反映）": "\\"? (Applied when saved)",
+ "」を外しました（即時反映）": "\\" was removed (applied immediately)",
+ "」を追加しました（即時反映）": "\\" was added (applied immediately)",
+ "いずれかの条件に一致 (OR)": "Match any condition (OR)",
+ "ここへ .xsp / .tbn をドラッグ＆ドロップ": "Drag & drop .xsp / .tbn files here",
+ "この上に移動": "Move onto this",
+ "この項目をデフォルト（空）に戻します。よろしいですか？": "This item will be reset to the default (empty). Are you sure?",
+ "すべての条件に一致 (AND)": "Match all conditions (AND)",
+ "やり直しました": "Redone",
+ "やり直す": "Redo",
+ "アイコン:": "Icon:",
+ "アイコン: ドラッグ＆ドロップ・クリックして選択も可能": "Icon: drag & drop, or click to select",
+ "アイコンの保存に失敗しました: ": "Failed to save icon: ",
+ "アイコンを保存しました（即時反映）": "Icon saved (applied immediately)",
+ "アイコンを削除": "Delete Icon",
+ "アイコンを削除しました（即時反映）": "Icon deleted (applied immediately)",
+ "アドオン一覧を取得": "Fetch Add-on List",
+ "アルバム": "Album",
+ "アルバム (Albums)": "Albums",
+ "アルバムアーティスト": "Album Artist",
+ "アーティスト": "Artist",
+ "エラー: ": "Error: ",
+ "オリジナル年": "Original Year",
+ "オリジナル年代": "Original Decade",
+ "クリックして画像を選択": "Click to select an image",
+ "コピー先を選択": "Select Copy Destination",
+ "サーバー": "Server",
+ "サーバー名とアイコン": "Server Name and Icon",
+ "システムシャットダウン": "System Shutdown",
+ "システム再起動": "Restart System",
+ "ジャンル": "Genre",
+ "スマートプレイリストの保存先は変えず、プロキシのルートメニュー表示だけを分類します。プレイリストをフォルダへドラッグ＆ドロップで移動できます。プレイリストは常時複数選択できます。選んでから上部の「移動先を選択」「コピー先を選択」を押し、フォルダを選ぶと実行されます。どのフォルダにも入っていないものは「未分類」に集まります。階層フォルダもここに表示され、表示位置の変更のみできます（内容の編集は階層フォルダタブで実施）。": "This does not change where smart playlists are saved; it only organizes how they are shown in the proxy's root menu. Playlists can be moved into folders by drag & drop. Multiple playlists can be selected at any time. After selecting, press \\"Select Move Destination\\" or \\"Select Copy Destination\\" above and choose a folder to carry out the action. Playlists that are not in any folder are gathered under \\"Unclassified\\". Hierarchy folders are also shown here, but only their display position can be changed (edit their contents in the Hierarchy Folders tab).",
+ "タイトル": "Title",
+ "ダミーフォルダ名:": "Dummy folder name:",
+ "ダミーフォルダ（保存先サブフォルダ）": "Dummy Folder (destination subfolder)",
+ "デフォルト": "Default",
+ "デフォルトに戻しました": "Reset to default",
+ "デフォルト：有効": "Default: Enabled",
+ "デフォルト：有効（制限1）": "Default: Enabled (Limit 1)",
+ "デフォルト：無効": "Default: Disabled",
+ "ドラッグ＆ドロップで移動": "Drag & drop to move",
+ "ドラッグ＆ドロップ・クリックして選択も可能": "Drag & drop, or click to select",
+ "ドラッグ＆ドロップ操作を10ステップまで戻せます": "Drag & drop operations can be undone up to 10 steps",
+ "パスワード": "Password",
+ "パスワードは設定ファイルに保存されます（ファイル権限は所有者のみ読み書き可にします）。設定画面自体に認証は無いため、LAN内のみで使う前提は従来どおりです。保存済みパスワードは画面へ表示しません。": "The password is saved in the settings file (file permissions are set so only the owner can read and write it). The settings page itself has no authentication, so as before it is intended for use within the LAN only. The saved password is not shown on screen.",
+ "パスワード保存済み": "Password saved",
+ "フォルダをここへドラッグ＆ドロップすると、フォルダ外（最上位）へ移動します": "Drag & drop a folder here to move it out of its folder (to the top level)",
+ "プレイリスト内容プレビュー（入力に合わせて自動更新）": "Playlist Contents Preview (updates automatically as you type)",
+ "プレイリスト名": "Playlist Name",
+ "プロキシからKodiへ一覧を要求するとき、必要なメタデータ項目だけを指定（Filter制限）して、最初から小さい応答を受け取ります。VPN経由など転送量が効く場面で一覧表示が軽くなります。変更は即時反映され、再起動は不要です。表示・並び替え・キュー追加・再生に影響が出た場合は、無効に戻してください。制限2は表示・再生に必要な項目のみに絞る強い制限、制限3は制限1に再生用属性の明示指定を加えたものです。制限2・3とも検証は不十分ですが、fidataでも動作（再生）しました。ただし制限3ではアルバムアートが更新されない場合があります。安全性の高い制限1をデフォルトにしています。": "When the proxy requests a list from Kodi, it specifies only the metadata items it needs (Filter limit), so it receives a smaller response from the start. This makes list display lighter in situations where transfer volume matters, such as over a VPN. Changes take effect immediately; no restart is needed. If display, sorting, adding to the queue, or playback is affected, set it back to Disabled. Limit 2 is a strong limit that narrows the items to only those needed for display and playback; Limit 3 is Limit 1 plus explicit specification of playback attributes. Limits 2 and 3 are both insufficiently verified, but they did work (play) with fidata. With Limit 3, however, album art may not update. The safer Limit 1 is the default.",
+ "プロキシが保持している一覧のキャッシュだけを消します。次に開いた一覧はKodiから取り直します。": "Clears only the list cache held by the proxy. The next list you open will be fetched from Kodi again.",
+ "プロキシを再起動": "Restart the Proxy",
+ "プロキシを再起動しています…": "Restarting the proxy…",
+ "プロキシを再起動しました": "Restarted the proxy",
+ "プロキシキャッシュ設定": "Proxy Cache Settings",
+ "プロキシ再起動": "Restart Proxy",
+ "プロキシ閲覧キャッシュを削除": "Delete the Proxy Browse Cache",
+ "プロキシ閲覧キャッシュ削除": "Delete Proxy Browse Cache",
+ "ボタンを押すと、注意表示のうえで本当に電源OFFするか確認します。権限不足で実行できない場合は、その旨を表示します。": "Pressing the button shows a warning and asks you to confirm that you really want to turn the power OFF. If it cannot be executed due to insufficient permissions, that is shown.",
+ "ポート": "Port",
+ "メンテナンス": "Maintenance",
+ "ユーザー名": "Username",
+ "ライブラリやスマートプレイリストの画像を変更しても古い画像が表示される場合に使います。Kodiの userdata/Thumbnails 配下と Database/Textures*.db を削除し、プロキシの閲覧キャッシュも消します。画像は次回表示時に作り直されるため、最初の表示は遅くなります。Kodiが古いキャッシュをメモリに保持している場合があるため、削除後はKodiの再起動も行ってください。": "Use this when old images are still shown even after changing library or smart playlist images. It deletes Kodi's userdata/Thumbnails contents and Database/Textures*.db, and also clears the proxy's browse cache. Images are rebuilt the next time they are displayed, so the first display will be slow. Kodi may still hold the old cache in memory, so please also restart Kodi after deleting.",
+ "ライブラリ更新などでキャッシュを消した後、固定したリストと最近開いたリストを裏で作り直します。固定は最大3件、ページ数は最大50です。": "After the cache is cleared, for example by a library update, pinned lists and recently opened lists are rebuilt in the background. Up to 3 pinned lists, and up to 50 pages.",
+ "ランダム (Random)": "Random",
+ "リストア": "Restore",
+ "リストア用zip:": "Zip file to restore:",
+ "ルートメニューに階層フォルダを表示し、その配下をKodiの音楽DB（MyMusic*.db）を読み取り専用で引いて、年代・アルバムアーティスト等の段で辿れるようにします。階層フォルダは複数登録でき、それぞれ表示名称・アイコン画像・段の組み合わせ・有効/無効を独立に持てます。判定はアルバム単位で、アルバムの1トラック目のタグで決まります（同じアルバムの曲は同じフォルダに入ります）。フォルダの数値はアルバム数です（アルバム自体の数値は曲数）。1トラック目とアルバム情報のどちらにも年が無いアルバムは「不明」に集まります。変更は「階層フォルダの設定を保存」で即時反映され、再起動は不要です。アイコン画像は保存済みのフォルダについて、下の枠へPNG/JPEG画像をドラッグ＆ドロップするか、枠をクリックしてファイルを選ぶと差し替わります。": "Shows hierarchy folders in the root menu; below them, Kodi's music database (MyMusic*.db) is queried read-only so you can browse by levels such as decade and album artist. Multiple hierarchy folders can be registered, each with its own display name, icon image, combination of levels, and enabled/disabled state. Classification is per album, determined by the tags of the album's first track (songs from the same album go into the same folder). The number shown for a folder is the album count (the number for an album itself is the track count). Albums with no year in either the first track or the album information are gathered under \\"Unknown\\". Changes take effect immediately with \\"Save Hierarchy Folder Settings\\"; no restart is needed. For a saved folder, the icon image can be replaced by dragging & dropping a PNG/JPEG image onto the frame below, or by clicking the frame and choosing a file.",
+ "ルートメニュー管理": "Root Menu Management",
+ "ルート直下展開表示": "Expand at root level",
+ "一括バックアップ（zip）": "Full Backup (zip)",
+ "一括バックアップ（zip）には、スマートプレイリスト（.xsp / .tbn）に加えて、階層フォルダの設定（名前・段・アイコン・絞り込み等）とルートメニューでの位置も含まれます。リストアすると階層フォルダも戻ります。階層フォルダを含まない旧形式のzipもリストアできます。": "The full backup (zip) includes, in addition to the smart playlists (.xsp / .tbn), the hierarchy folder settings (names, levels, icons, filters, etc.) and their positions in the root menu. Restoring also brings back the hierarchy folders. Older-format zip files that do not include hierarchy folders can also be restored.",
+ "一覧を更新": "Refresh List",
+ "一覧応答をgzip圧縮して転送量を減らします。自動は、クライアントが Accept-Encoding: gzip を申告した場合のみ圧縮します。fidataは申告しないため影響を受けません。対応クライアントではVPN経由の一覧表示が大幅に軽くなります。強制有効は申告の有無にかかわらず圧縮します。fidataでは一覧が表示されなくなることを確認済みです。変更は即時反映され、再起動は不要です。": "Compresses list responses with gzip to reduce transfer volume. Auto compresses only when the client declares Accept-Encoding: gzip. fidata does not declare it, so it is unaffected. With supporting clients, list display over a VPN becomes much lighter. Force Enabled compresses regardless of whether it is declared. It has been confirmed that with fidata, lists are no longer displayed in that case. Changes take effect immediately; no restart is needed.",
+ "不明": "Unknown",
+ "並び順": "Sort By",
+ "仮想フォルダ・割り当て・並び順:": "Virtual folders, assignments, and sort order:",
+ "件を追加しました（即時反映）": " item(s) added (applied immediately)",
+ "作成した .xsp と .tbn を、Kodiのプレイリストフォルダ配下へ保存します。": "Saves the created .xsp and .tbn files under Kodi's playlist folder.",
+ "作曲者": "Composer",
+ "使う": "Use",
+ "使わない": "Do not use",
+ "例：Random 10 Songs": "e.g. Random 10 Songs",
+ "保存しました": "Saved",
+ "保存に失敗しました": "Failed to save",
+ "保存に失敗しました: ": "Failed to save: ",
+ "元に戻しました": "Undone",
+ "元に戻す": "Undo",
+ "全て追加しています…": "Adding all…",
+ "再生回数": "Play Count",
+ "再読み込み": "Reload",
+ "再起動後の応答を確認できませんでした。少し待って画面を再読み込みしてください": "Could not confirm a response after the restart. Please wait a little and reload the page",
+ "削除": "Delete",
+ "削除に失敗しました": "Failed to delete",
+ "名前:": "Name:",
+ "固定するリストを選ぶ（Kodiの階層から選ぶ）": "Choose Lists to Pin (from the Kodi hierarchy)",
+ "固定するリスト（最大3件）": "Lists to Pin (max. 3)",
+ "固定分の先読みページ数:": "Prefetch pages for pinned lists:",
+ "失敗しました: ": "Failed: ",
+ "実行しました": " executed",
+ "対象": "Target",
+ "幅 px": "Width (px)",
+ "年": "Year",
+ "年代": "Decade",
+ "年代・年の取得順は、オリジナル発売日→発売日→旧iYearです。オリジナル年代・オリジナル年はオリジナル発売日だけを使う段で、第1段に置くとオリジナル情報のある曲が先に分かれます（無い曲はその段では「不明」になり、下の段で年代等を置くとそちらで分かれます）。表示名称を空にすると、最初のフォルダは「年代別」、追加したフォルダは「階層フォルダ」に戻ります。": "Decade and year are obtained in the order: original release date → release date → legacy iYear. Original Decade and Original Year are levels that use only the original release date; placing one as the first level separates out songs that have original-release information first (songs without it become \\"Unknown\\" at that level, and if a decade or similar level is placed below, they are separated there). If the display name is left empty, the first folder reverts to \\"By Decade\\" and added folders revert to \\"Hierarchy Folder\\".",
+ "年代・年の最終候補にパス中の年を使う（フォルダ名の[YYYY-MM-DD]形式を優先。誤判定があり得ます。使ったフォルダには「（パス）」と表示。変更で即時保存）": "Use the year in the path as the final fallback for decade/year (the [YYYY-MM-DD] form in folder names takes priority. Misjudgment is possible. Folders where it was used are shown with \\"(path)\\". Saved immediately on change)",
+ "年代・年の最終候補にライブラリ追加日を使う（使ったフォルダには「（追加日）」と表示）": "Use the library date added as the final fallback for decade/year (folders where it was used are shown with \\"(date added)\\")",
+ "年代別": "By Decade",
+ "年判定の内訳を確認": "Check Year Determination Breakdown",
+ "強制有効": "Force Enabled",
+ "戻しました": "Moved back",
+ "戻る": "Back",
+ "指揮者": "Conductor",
+ "昇順": "Ascending",
+ "曲 (Songs)": "Songs",
+ "有効": "Enabled",
+ "有効（制限1）": "Enabled (Limit 1)",
+ "有効（制限2）": "Enabled (Limit 2)",
+ "有効（制限3）": "Enabled (Limit 3)",
+ "未分類": "Unclassified",
+ "未分類の表示:": "Unclassified display:",
+ "未読み込み": "Not loaded",
+ "条件の判定": "Match Conditions",
+ "検索": "Search",
+ "検索設定を保存しました（即時反映）": "Search setting saved (applied immediately)",
+ "検索（UPnP Search）": "Search (UPnP Search)",
+ "注意：シャットダウンするとRaspberry Piが電源OFFになり、リモートでは操作不能になります。再び使うには、電源の入れ直しなど現地での操作が必要です。Kodiとプロキシも停止し、再生と閲覧はできなくなります。": "Caution: Shutting down turns the Raspberry Pi's power OFF, and it can no longer be operated remotely. To use it again, on-site action such as turning the power back on is required. Kodi and the proxy also stop, and playback and browsing become unavailable.",
+ "無効": "Disabled",
+ "画像・入力をクリア": "Clear Image and Input",
+ "画像形式": "Image Format",
+ "画質（JPEG用）": "Quality (for JPEG)",
+ "画面エラー: ": "Page error: ",
+ "登録を保存": "Save Registration",
+ "登録済みアドオン:": "Registered add-ons:",
+ "直近のKodi再起動時間: 履歴はまだありません": "Recent Kodi restart times: no history yet",
+ "直近のKodi再起動時間（新しい順）: ": "Recent Kodi restart times (newest first): ",
+ "確認に失敗しました": "Failed to check",
+ "秒": " s",
+ "秒経過（終了待ちで3分ほどかかる場合があります）": " s elapsed (waiting for exit may take about 3 minutes)",
+ "移動先を選択": "Select Move Destination",
+ "絞り込みスマートプレイリスト ": "Filter smart playlist ",
+ "自動分の先読みページ数:": "Prefetch pages for automatic lists:",
+ "自動分の最大件数:": "Maximum number of automatic lists:",
+ "自動（申告時のみ）": "Auto (only when declared)",
+ "表示": "Show",
+ "表示名称 ": "Display name ",
+ "複製": "Duplicate",
+ "設定の読み込みに失敗しました: ": "Failed to load settings: ",
+ "設定を保存": "Save Settings",
+ "設定を保存してからプロキシ自身を再起動します。再起動中は数秒間、閲覧と再生が止まります。": "Saves the settings, then restarts the proxy itself. Browsing and playback stop for a few seconds during the restart.",
+ "設定を保存してプロキシを再起動します。再起動中は数秒間、閲覧と再生が止まります。よろしいですか？": "The settings will be saved and the proxy restarted. Browsing and playback will stop for a few seconds during the restart. Are you sure?",
+ "評価": "Rating",
+ "認証情報を保存": "Save Credentials",
+ "認証情報を削除": "Delete Credentials",
+ "読み込み中…": "Loading…",
+ "追加できる段がありません": "No more levels can be added",
+ "進む": "Forward",
+ "進めました": "Moved forward",
+ "降順": "Descending",
+ "階層フォルダ": "Hierarchy Folders",
+ "階層フォルダ「": "Delete hierarchy folder \\"",
+ "階層フォルダの設定を保存": "Save Hierarchy Folder Settings",
+ "階層フォルダの設定を保存しました（即時反映）": "Hierarchy folder settings saved (applied immediately)",
+ "階層フォルダ（試作）": "Hierarchy Folders (Prototype)",
+ "電源OFF": "Power OFF",
+ "非表示": "Hide",
+ "項目数（0で無制限）": "Number of Items (0 = unlimited)",
+ "順序": "Direction",
+ "高さ px": "Height (px)",
+ "（なし：全件）": "(None: all items)",
+ "（固定なし）": "(none pinned)",
+ "（段なし。1つ以上追加してください）": "(No levels. Please add at least one.)",
+ "（見つかりません：空表示）": "(not found: shown empty)",
+ "（配下を自動展開）": "(auto-expand contents)",
+ "（階層フォルダなし。「＋ 階層フォルダを追加」で登録できます）": "(No hierarchy folders. Register one with \\"+ Add Hierarchy Folder\\".)",
+ "（項目なし）": "(no items)",
+ "＋ ルールを追加": "+ Add Rule",
+ "＋ 段を追加": "+ Add Level",
+ "＋ 階層フォルダを追加": "+ Add Hierarchy Folder",
+ " MiB）。Kodiを再起動してください": " MiB). Please restart Kodi",
+ "KODI画像キャッシュを削除しています…": "Deleting the KODI image cache…",
+ "KODI画像キャッシュを削除しました（": "Deleted the KODI image cache (",
+ "Kodiの画像キャッシュ（Thumbnails配下とTextures*.db）を全て削除します。削除後はKodiの再起動も必要です。よろしいですか？": "Delete all of Kodi's image cache (everything under Thumbnails and Textures*.db). Kodi will also need to be restarted afterwards. Continue?",
+ "Kodi再起動の完了を確認できませんでした。少し待って状態を確認してください": "Could not confirm that the Kodi restart finished. Please wait a moment and check the status",
+ "Kodi再起動の結果を確認してください（状態: ": "Please check the Kodi restart result (state: ",
+ "Raspberry Piを再起動します。再起動中はKodiとプロキシも停止し、再生と閲覧はできなくなります。よろしいですか？": "Restart the Raspberry Pi. Kodi and the proxy will also stop during the restart, and playback and browsing will be unavailable. Continue?",
+ "、": ", ",
+ "」を削除しますか？中のプレイリストは未分類に戻ります": "\\"? Playlists inside will return to Unclassified",
+ "」を実行しますか？": "\\"?",
+ "アイコンの設定に失敗しました（PNG/JPEGのみ）": "Failed to set the icon (PNG/JPEG only)",
+ "アイコンを保存しました": "Saved the icon",
+ "アイコンを削除しました": "Deleted the icon",
+ "アイコンを設定しました": "Set the icon",
+ "アイコン保存に失敗しました": "Failed to save the icon",
+ "アイコン削除": "Delete icon",
+ "アドオン「": "Run the add-on \\"",
+ "アドオンを実行しました: ": "Ran the add-on: ",
+ "アドオン一覧を取得しています…": "Fetching the add-on list…",
+ "アドオン登録を保存しました（": "Saved the add-on registration (",
+ "コピー先のフォルダを選んでください": "Please select the destination folder to copy to",
+ "シャットダウンに失敗しました: ": "Failed to shut down: ",
+ "シャットダウンを実行しています…": "Shutting down…",
+ "シャットダウンを開始しました": "Started the shutdown",
+ "シャットダウン要求を送りました（応答が途切れた場合は電源OFFが始まっている可能性があります）": "Sent the shutdown request (if the response was cut off, power-off may already have begun)",
+ "ファイル、": " files, ",
+ "ファイルを選んでください": "Please choose a file",
+ "フォルダ「": "Delete the folder \\"",
+ "フォルダ名": "Folder name",
+ "プロキシ閲覧キャッシュを削除しました": "Deleted the proxy browsing cache",
+ "仮想フォルダの保存に失敗しました: ": "Failed to save the virtual folders: ",
+ "件選択中": " selected",
+ "件）": " items)",
+ "保存済みのKodi認証情報を削除しますか？": "Delete the saved Kodi credentials?",
+ "先にプレイリストを選んでください": "Please select a playlist first",
+ "先頭表示": "Show at top",
+ "全て追加": "Add all",
+ "内容の編集は階層フォルダタブで実施": "Edit the contents in the Hierarchy Folders tab",
+ "再起動に失敗しました: ": "Failed to restart: ",
+ "再起動を実行しています…": "Restarting…",
+ "再起動を開始しました": "Started the restart",
+ "再起動要求を送りました（応答が途切れた場合は再起動が始まっている可能性があります）": "Sent the restart request (if the response was cut off, the restart may already have begun)",
+ "削除に失敗しました: ": "Failed to delete: ",
+ "取得失敗: ": "Fetch failed: ",
+ "名前変更": "Rename",
+ "固定する": "Pin",
+ "固定は最大3件です": "You can pin up to 3 items",
+ "固定済み": "Pinned",
+ "実行": "Run",
+ "実行に失敗しました: ": "Failed to run: ",
+ "実行可能なアドオンが見つかりませんでした": "No runnable add-ons were found",
+ "未分類を折りたたむ": "Collapse Unclassified",
+ "未分類を開く": "Open Unclassified",
+ "未分類（": "Unclassified (",
+ "末尾表示": "Show at bottom",
+ "本当に再起動しますか？": "Are you sure you want to restart?",
+ "本当に電源OFFしますか？": "Are you sure you want to power off?",
+ "登録は最大3件までです": "You can register up to 3 add-ons",
+ "登録保存に失敗しました: ": "Failed to save the registration: ",
+ "登録済みアドオンはありません": "No add-ons are registered",
+ "移動先のフォルダを選んでください": "Please select the destination folder to move to",
+ "自分の子フォルダへは移動できません": "Cannot move a folder into its own subfolder",
+ "自動展開中": "Auto-expanding",
+ "認証情報の保存に失敗しました: ": "Failed to save the credentials: ",
+ "認証情報の削除に失敗しました: ": "Failed to delete the credentials: ",
+ "認証情報を保存しました": "Saved the credentials",
+ "認証情報を削除しました": "Deleted the credentials",
+ "読み込み失敗: ": "Load failed: ",
+ "追加": "Add",
+ "追加済み": "Added",
+ "選択を解除しました": "Cleared the selection",
+ "選択中": "Selected",
+ "配下を自動展開": "Auto-expand contents",
+ "開く": "Open",
+ "階層フォルダなどのルート項目は仮想フォルダへ入れられません。表示位置の変更のみできます": "Root items such as hierarchy folders cannot be put into a virtual folder. You can only change their display position",
+ "（デフォルトフォルダ）": " (default folder)",
+ "（折りたたみ中）": "(collapsed)",
+ "（無効：ルートメニューには表示されません）": "(disabled: not shown in the root menu)",
+ "＋ フォルダを追加": "+ Add folder",
+ "＋子フォルダ": "+ Subfolder",
+ " をダミーフォルダへリストアします。同名ファイルは上書きされます。よろしいですか？": " will be restored to the dummy folder. Files with the same name will be overwritten. Continue?",
+ " を削除しますか？": " — delete this?",
+ ".xsp / .tbn ファイルをドロップしてください": "Please drop .xsp / .tbn files",
+ "KODIツール初期化エラー: ": "KODI tool initialization error: ",
+ "Kodiへ保存しました: ": "Saved to Kodi: ",
+ "smartplaylistとして解析できませんでした。下の原文を確認してください。": "Could not parse this as a smartplaylist. Please check the original text below.",
+ "tbn削除": "Delete tbn",
+ "xsp削除": "Delete xsp",
+ "zip内の .xsp / .tbn をKodi側へリストアします。階層フォルダの設定が含まれている場合は、階層フォルダもリストアされます。同名ファイルと階層フォルダ設定は上書きされます。よろしいですか？": "The .xsp / .tbn files in the zip will be restored to Kodi. If hierarchy folder settings are included, the hierarchy folders will also be restored. Files with the same name and the hierarchy folder settings will be overwritten. Continue?",
+ "、階層フォルダ ": ", hierarchy folder(s): ",
+ "その他の要素: ": "Other elements: ",
+ "と一致する": "is",
+ "ひらがな（カナ・ローマ字を自動生成）": "Hiragana (katakana and romaji are generated automatically)",
+ "を含まない": "does not contain",
+ "を含む": "contains",
+ "パス": "Path",
+ "プレイリスト名を入力してください": "Please enter a playlist name",
+ "リストアしました: ": "Restored: ",
+ "リストアに失敗しました: ": "Failed to restore: ",
+ "リストア用zipを選んでください": "Please select a zip file to restore from",
+ "ルール: ": "Rule: ",
+ "上書きしますか？（バックアップを作成します）": "Overwrite? (A backup will be created)",
+ "両方削除": "Delete both",
+ "並び順: ": "Sort order: ",
+ "件": " item(s)",
+ "保存失敗": "Save failed",
+ "保存完了": "Saved",
+ "値を入力": "Enter a value",
+ "削除しました: ": "Deleted: ",
+ "原文（.xsp）": "Original text (.xsp)",
+ "名（漢字）": "Given name (kanji)",
+ "姓（漢字）": "Family name (kanji)",
+ "対象: ": "Type: ",
+ "既存ファイルがあります: ": "Existing file(s) found: ",
+ "条件の判定: ": "Match: ",
+ "漢字（そのまま出力）": "Kanji (output as-is)",
+ "画像と入力をクリアしました": "Cleared the image and input",
+ "直接入力／海外アーティスト（1行1項目）": "Direct input / non-Japanese artists (one item per line)",
+ "表示失敗: ": "Failed to display: ",
+ "閉じる": "Close",
+ "項目数制限: ": "Item limit: ",
+ "（ファイルなし）": "(No files)",
+ "Kodiを再起動しました（": "Restarted Kodi (",
+ "言語の保存に失敗しました": "Failed to save the language",
+ "段目": "Level"
+};
+const I18N_PATTERNS=[
+ [/^(\\d+)段目 ?$/,'Level $1 '],
+ [/^(\\d+)\\. (.*)$/,'$1. $2'],
+ [/^未分類（(\\d+)件）(（折りたたみ中）)?$/,(m)=>'Unclassified ('+m[1]+')'+(m[2]?' (collapsed)':'')],
+ [/^(\\d+)件選択中$/,'$1 selected'],
+ [/^直近のKodi再起動時間（新しい順）: (.*)$/,(m)=>'Recent Kodi restart times (newest first): '+m[1].replace(/秒/g,'s')],
+ [/^※ 先頭(\\d+)件のみ表示（全(\\d+)件）。「全て追加」は全件が対象です$/,'* Showing only the first $1 items (of $2 total). "Add all" applies to all items'],
+ [/^ アルバム(\\d+)件中、タグの年 (\\d+)件／フォルダ名の日付\\[YYYY-MM-DD\\]等 (\\d+)件／ライブラリ追加日 (\\d+)件／パス中の年 (\\d+)件／不明 (\\d+)件（最終候補を両方使う場合の内訳）$/,' Of $1 albums: tag year $2 / folder-name date [YYYY-MM-DD] etc. $3 / library date added $4 / year in path $5 / unknown $6 (breakdown when both fallbacks are used)'],
+ [/^リストアしました: (\\d+)件、階層フォルダ (\\d+)件$/,'Restored: $1 items, $2 hierarchy folders'],
+ [/^リストアしました: (\\d+)件$/,'Restored: $1 items'],
+];
+const I18N_NORM={};
+Object.keys(I18N_EN).forEach(k=>{I18N_NORM[k.replace(/\\s+/g,' ').trim()]=I18N_EN[k];});
+const I18N_NOSPACE={};
+Object.keys(I18N_EN).forEach(k=>{I18N_NOSPACE[k.replace(/\\s+/g,'')]=I18N_EN[k];});
+function translateText(t){
+  if(uiLanguage!=='en'||!t)return t;
+  const m=t.match(/^(\\s*)([\\s\\S]*?)(\\s*)$/);
+  const core=m[2].replace(/\\s+/g,' ');
+  if(I18N_NORM[core])return m[1]+I18N_NORM[core]+m[3];
+  const nospace=core.replace(/\\s+/g,'');
+  if(I18N_NOSPACE[nospace])return m[1]+I18N_NOSPACE[nospace]+m[3];
+  for(const [re,repl] of I18N_PATTERNS){
+    const mm=core.match(re);
+    if(mm)return m[1]+(typeof repl==='function'?repl(mm):core.replace(re,repl))+m[3];
+  }
+  let out=core;
+  // Long fixed phrases (notes / messages) inside dynamic text.
+  // Short words are exact-match only, so user-chosen names
+  // containing them are not rewritten.
+  for(const k of Object.keys(I18N_NORM).sort((a,b)=>b.length-a.length)){
+    if(k.length>=6&&out.includes(k))out=out.split(k).join(I18N_NORM[k]);
+  }
+  return m[1]+out+m[3];
+}
+const I18N_SKIP='.playlist-row-name,.vf-name,.addon-name,#playlistPreview,[data-no-i18n]';
+function translateNode(root){
+  if(uiLanguage!=='en'||!root)return;
+  const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+  const nodes=[];
+  while(walker.nextNode())nodes.push(walker.currentNode);
+  nodes.forEach(n=>{
+    const parent=n.parentElement;
+    if(!parent)return;
+    if(parent.classList&&parent.classList.contains('vf-name')){
+      const t=n.nodeValue.trim();
+      if(t==='年代別')n.nodeValue='By Decade';
+      else if(t==='階層フォルダ')n.nodeValue='Hierarchy Folder';
+      else if(t.endsWith('（デフォルトフォルダ）'))
+        n.nodeValue=t.replace('（デフォルトフォルダ）',' (default folder)');
+      else n.nodeValue=translateText(n.nodeValue).startsWith('Unclassified')
+        ?translateText(n.nodeValue):n.nodeValue;
+      return;
+    }
+    if(parent.closest(I18N_SKIP))return;
+    if(parent.tagName==='SCRIPT'||parent.tagName==='STYLE'||parent.tagName==='TEXTAREA')return;
+    let v=translateText(n.nodeValue);
+    if(parent.classList&&parent.classList.contains('playlist-view-btn'))
+      v=n.nodeValue.trim()==='表示'?'View':n.nodeValue.trim()==='閉じる'?'Close':v;
+    if(v!==n.nodeValue)n.nodeValue=v;
+  });
+  const els=root.querySelectorAll?root.querySelectorAll('[placeholder],[title]'):[];
+  els.forEach(el=>{
+    if(el.closest&&el.closest(I18N_SKIP))return;
+    ['placeholder','title'].forEach(attr=>{
+      const v=el.getAttribute&&el.getAttribute(attr);
+      if(v){const t=translateText(v);if(t!==v)el.setAttribute(attr,t);}
+    });
+  });
+  if(root===document.body)document.title=translateText(document.title);
+}
+let i18nObserver=null;
+function applyI18n(){
+  document.documentElement.lang=uiLanguage;
+  const sel=$('uiLanguage');if(sel)sel.value=uiLanguage;
+  if(uiLanguage!=='en')return;
+  if(i18nObserver)i18nObserver.disconnect();
+  translateNode(document.body);
+  if(!i18nObserver){
+    i18nObserver=new MutationObserver(muts=>{
+      i18nObserver.disconnect();
+      muts.forEach(mu=>{
+        if(mu.type==='characterData')translateNode(mu.target.parentElement||document.body);
+        mu.addedNodes&&mu.addedNodes.forEach(n=>{
+          if(n.nodeType===1)translateNode(n);
+          else if(n.nodeType===3&&n.parentElement)translateNode(n.parentElement);
+        });
+      });
+      i18nObserver.observe(document.body,{childList:true,subtree:true,characterData:true});
+    });
+  }
+  i18nObserver.observe(document.body,{childList:true,subtree:true,characterData:true});
+}
+async function changeUiLanguage(lang){
+  const r=await fetch('/settings/api/language',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({language:lang})});
+  if(r.ok){location.reload();}
+  else{msg('言語の保存に失敗しました');}
+}
+const _nativeConfirm=window.confirm.bind(window);
+window.confirm=function(t){return _nativeConfirm(translateText(String(t)));};
 async function fetchJson(url,options){const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),20000);try{const r=await fetch(url,{...(options||{}),signal:ctl.signal});return await r.json();}finally{clearTimeout(timer);}}
-function msg(t){$('msg').textContent=t;}
+function msg(t){$('msg').textContent=translateText(String(t));}
 function renderKodiRestartHistory(history){
   const el=$('kodiRestartHistory');if(!el)return;
   el.textContent=(history&&history.length)
@@ -6292,6 +6785,8 @@ function renderKodiRestartHistory(history){
 }
 async function load(){
   let c;try{c=await fetchJson('/settings/api/config');}catch(e){msg('設定の読み込みに失敗しました: '+e);return;}
+  if(c.ui_language&&(c.ui_language==='en'||c.ui_language==='ja'))uiLanguage=c.ui_language;
+  applyI18n();
   $('name').value=c.name||'';$('name').placeholder=c.default_name;
   entries=c.entries||[];pinned=c.pinned_entries||[];$('pinnedPages').value=c.pinned_pages??20;$('autoMax').value=c.auto_max??32;$('autoPages').value=c.auto_pages??20;renderEntries();renderPinned();
   $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';$('searchEnabled').value=c.search_enabled===false?'off':'on';hierarchyFolders=c.hierarchy_folders||[];hierarchyPlaylists=c.playlists||[];renderHierarchyFolders();itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
@@ -6541,14 +7036,14 @@ async function saveSearchEnabled(){
 }
 const HIERARCHY_FIELDS=[['origdecade','オリジナル年代'],['decade','年代'],['origyear','オリジナル年'],['year','年'],['artist','アーティスト'],['albumartist','アルバムアーティスト'],['genre','ジャンル'],['composer','作曲者'],['conductor','指揮者'],['album','アルバム']];
 let hierarchyFolders=[],hierarchyPlaylists=[];
-function hierarchyDisplayName(f){return f.name||(f.id==='main'?'年代別':'階層フォルダ');}
+function hierarchyDisplayName(f){if(f.name)return f.name;if(f.display_name)return f.display_name;return uiLanguage==='en'?(f.id==='main'?'By Decade':'Hierarchy Folder'):(f.id==='main'?'年代別':'階層フォルダ');}
 function renderHierarchyFolders(){
   const box=$('hierarchyFolders');if(!box)return;box.innerHTML='';
   if(!hierarchyFolders.length)box.textContent='（階層フォルダなし。「＋ 階層フォルダを追加」で登録できます）';
   hierarchyFolders.forEach((f,fi)=>{
     const card=document.createElement('div');card.className='hierarchy-card';
     const head=document.createElement('p');
-    const title=document.createElement('strong');
+    const title=document.createElement('strong');title.dataset.noI18n='1';
     title.textContent=(fi+1)+'. '+hierarchyDisplayName(f);
     head.appendChild(title);
     [['↑',()=>{if(fi>0){[hierarchyFolders[fi-1],hierarchyFolders[fi]]=[hierarchyFolders[fi],hierarchyFolders[fi-1]];renderHierarchyFolders();}}],
@@ -6661,7 +7156,7 @@ function renderHierarchyFolders(){
 }
 function addHierarchyFolder(){
   hierarchyFolders.push({id:'new'+Date.now().toString(36),
-    name:hierarchyFolders.length?'':'年代別',enabled:true,
+    name:'',enabled:true,
     levels:['genre','decade','albumartist','album'],
     dateadded_fallback:false,path_fallback:false,playlist_path:'',icon:false});
   renderHierarchyFolders();
@@ -6844,7 +7339,7 @@ function vfPlaylistRow(path,fromFolder){
  const isSel=vfSelection.some(x=>x.path===path&&x.from===fromFolder);
  if(isSel)d.classList.add('selected');
  if(vfMulti){const cb=document.createElement('input');cb.type='checkbox';cb.checked=isSel;cb.style.marginRight='.5em';d.appendChild(cb);}
- d.appendChild(document.createTextNode(vfPlaylistName(path)));
+ const _pn=document.createElement('span');_pn.dataset.noI18n='1';_pn.textContent=vfPlaylistName(path);d.appendChild(_pn);
  if(fromFolder){
   const handle=document.createElement('button');
   handle.textContent='ドラッグ＆ドロップで移動';handle.draggable=true;
@@ -7414,9 +7909,11 @@ function addRule(){
  row.innerHTML=`<div class="rule-head"><select class="field" onchange="toggleHelper(this)"><option value="artist">アーティスト</option><option value="genre">ジャンル</option><option value="title">タイトル</option><option value="year">年</option><option value="rating">評価</option><option value="path">パス</option></select>
  <select class="operator"><option value="contains">を含む</option><option value="is">と一致する</option><option value="doesnotcontain">を含まない</option></select>
  <button class="danger" onclick="this.closest('.rule-row').remove()">削除</button></div>
- <div class="artist-helper"><p>漢字（そのまま出力）</p><div class="pair"><input type="text" class="jpS" placeholder="姓（漢字）"><input type="text" class="jpG" placeholder="名（漢字）"></div>
+ ${uiLanguage==='en'
+   ?'<div class="artist-helper"><p>Direct input (one item per line)</p><textarea class="rawList" style="width:100%;height:4em"></textarea></div>'
+   :`<div class="artist-helper"><p>漢字（そのまま出力）</p><div class="pair"><input type="text" class="jpS" placeholder="姓（漢字）"><input type="text" class="jpG" placeholder="名（漢字）"></div>
  <p>ひらがな（カナ・ローマ字を自動生成）</p><div class="pair"><input type="text" class="kanaS" placeholder="せい"><input type="text" class="kanaG" placeholder="めい"></div>
- <p>直接入力／海外アーティスト（1行1項目）<br><textarea class="rawList" style="width:100%;height:4em"></textarea></p></div>
+ <p>直接入力／海外アーティスト（1行1項目）<br><textarea class="rawList" style="width:100%;height:4em"></textarea></p></div>`}
  <div class="genre-helper" style="display:none"><p>${currentGenres.map(g=>`<button type="button" onclick="toggleGenre(this,'${g}')">${g}</button>`).join('')}</p></div>
  <div class="normal-input" style="display:none"><input type="text" class="ruleValue" placeholder="値を入力" style="width:100%"></div>`;
  $('rulesContainer').appendChild(row);
@@ -7500,11 +7997,16 @@ function buildXSP(){
  document.querySelectorAll('.rule-row').forEach(row=>{
   const field=row.querySelector('.field').value;const op=row.querySelector('.operator').value;
   if(field==='artist'){
-   const v=new Set();const kanjiS=row.querySelector('.jpS').value.trim();const kanjiG=row.querySelector('.jpG').value.trim();
+   const v=new Set();
+   if(uiLanguage==='en'){
+    row.querySelector('.rawList').value.split('\\n').forEach(val=>{const line=val.trim();if(line)v.add(line);});
+   }else{
+   const kanjiS=row.querySelector('.jpS').value.trim();const kanjiG=row.querySelector('.jpG').value.trim();
    if(kanjiS||kanjiG){v.add((kanjiS+kanjiG).trim());v.add((kanjiS+' '+kanjiG).trim());v.add((kanjiS+'\u3000'+kanjiG).trim());}
    const kanaS=row.querySelector('.kanaS').value.trim();const kanaG=row.querySelector('.kanaG').value.trim();
    if(kanaS||kanaG){getFullVariations((kanaS+' '+kanaG).trim(),true).forEach(x=>v.add(x));}
    row.querySelector('.rawList').value.split('\\n').forEach(val=>{const line=val.trim();if(line){if(/[ぁ-ん]/.test(line))getFullVariations(line,false).forEach(x=>v.add(x));else v.add(line);}});
+   }
    if(v.size){xml+=`    <rule field="artist" operator="${op}">\n`;v.forEach(val=>xml+=`        <value>${esc(val)}</value>\n`);xml+=`    </rule>\n`;}
   }else{
    const vals=row.querySelector('.ruleValue').value.split(',').map(v=>v.trim()).filter(v=>v);
@@ -7699,6 +8201,8 @@ async function refreshAfterRestore(message){
  await loadPlaylistFiles();
  msg(message);
 }
+applyI18n();
+try{const _t=sessionStorage.getItem('kodiProxyTab');if(_t&&_t!=='main'&&$('tab-'+_t))showTab(_t);}catch(e){}
 load();
 try{addRule();setupPlaylistDrop();setupImageDrop();imgConvLast=imgConvSnapshot();imgConvButtons();['imgWidth','imgHeight','imgFormat','imgQuality'].forEach(id=>$(id).addEventListener('change',imgConvChanged));const tool=$('tab-tool');['input','change','click'].forEach(ev=>tool.addEventListener(ev,()=>setTimeout(updatePlaylistPreview,0)));updatePlaylistPreview();setupDropFrame($('iconDrop'),uploadIconFile);}catch(e){msg('KODIツール初期化エラー: '+e);}
 </script></body></html>"""
@@ -7813,7 +8317,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_body(b'not found\n', 'text/plain', status=404)
         elif path == '/settings':
-            self.send_body(SETTINGS_PAGE.encode('utf-8'),
+            page = SETTINGS_PAGE.replace(
+                '__UI_LANGUAGE__', self.proxy.ui_language())
+            self.send_body(page.encode('utf-8'),
                            'text/html; charset=utf-8')
         elif path == '/settings/api/config':
             self.send_json({
@@ -7835,6 +8341,7 @@ class Handler(BaseHTTPRequestHandler):
                 'filter_didl_mode': self.proxy.filter_didl_mode(),
                 'gzip_didl_mode': self.proxy.gzip_didl_mode(),
                 'search_enabled': self.proxy.search_enabled(),
+                'ui_language': self.proxy.ui_language(),
                 'hierarchy_enabled':
                     self.proxy.hierarchy_enabled(),
                 'hierarchy_levels':
@@ -8110,6 +8617,11 @@ class Handler(BaseHTTPRequestHandler):
                               'gzip-didl'):
                     result = self.proxy.save_gzip_didl_mode(
                         json.loads(body or b'{}').get('mode'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/language':
+                    result = self.proxy.save_ui_language(
+                        json.loads(body or b'{}').get('language'))
                     self.send_json({'ok': True, **result})
                     return
                 elif path == ('/settings/api/maintenance/'

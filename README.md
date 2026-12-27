@@ -7,7 +7,7 @@ This is a small DLNA proxy that sits in front of Kodi when Kodi is used as a DLN
 - **Slow browsing:** large lists (albums, songs) take seconds to open because Kodi builds each item on every Browse request. The proxy splits a page request into parallel sub-requests, caches responses in memory and on disk, and prefetches following pages, so lists open quickly.
 - **Saved queues break after a Kodi restart:** Kodi's playback URLs are resolved through an in-memory table that is only built while browsing, so after a restart every saved queue entry returns 404. The proxy rewrites playback and artwork URLs to point at itself; when Kodi returns 404, it warms up just that one item and retries, so saved queues keep playing.
 
-The proxy is a single Python script (standard library only) and runs on the same machine as Kodi, typically a Raspberry Pi. It also provides a settings page for the server name/icon and a custom root menu, plus hierarchy folders that browse the library by tag levels (decade, genre, album artist, and so on) read from Kodi's music database. The detailed documentation below is in Japanese.
+The proxy is a single Python script (standard library only) and runs on the same machine as Kodi, typically a Raspberry Pi. It also provides a settings page for the server name/icon and a custom root menu, plus hierarchy folders that browse the library by tag levels (decade, genre, album artist, and so on) read from Kodi's music database. The settings UI can be switched between English and Japanese (Japanese is the default); in English mode the smart playlist tool takes direct input only, without the kana/romaji variant generation used for Japanese artists. The detailed documentation below is in Japanese.
 
 Kodi を DLNA サーバーとして音楽ライブラリを公開し、スマホの fidata（DLNAクライアントアプリ）で
 聴いています。Kodi を使い続ける理由は、ダミーフォルダとtbnファイルを使用することでプレイリストやスマートプレイリストに
@@ -39,7 +39,7 @@ service.repair で再起動後に全曲（約2万7千曲）分の BrowseMetadata
 ## 構成
 
 プロキシは Kodi と同じ Pi 上で動く Python スクリプト（標準ライブラリのみ、
-現在の版は v0.23.2）です。fidataからは「Kodi Proxy」という別の DLNA サーバーとして
+現在の版は v0.24.0）です。fidataからは「Kodi Proxy」という別の DLNA サーバーとして
 見え、そちらを選んで使います。
 
 - 一覧取得（Browse）は fidata → プロキシ → Kodi と中継します
@@ -131,6 +131,12 @@ SSDP 探索で Kodi を見つけ直します。
 ブラウザで `http://【RaspberryPiの固定化したIPアドレス】:8200/settings` を開くと、サーバー名の
 変更、アイコン画像（PNG/JPEG）のアップロード、ルートメニューの編集が
 できます。認証は付けていないので、LAN 内のみで使う想定です。
+設定画面上部の「言語 / Language:」で表示言語を日本語／英語に
+切り替えられます（既定は日本語、設定に保存されます）。
+英語モードではスマートプレイリスト作成ツールは直接入力のみになり、
+邦人アーティスト向けの表記ゆれ自動生成は行いません。
+名称未設定の階層フォルダ等の既定表示名も言語に追随します
+（保存済みの名前は変わりません）。
 
 ルート表示は「ルートメニュー管理」タブで1本のツリーとして編集
 できます。スマートプレイリストの保存先は変えず、プロキシ表示だけを
@@ -234,7 +240,7 @@ Kodi の URL で再試行して自己修正します。
 
 ### 過去バージョンの経緯（概要）
 
-このリポジトリは v0.23.2 を前提にしています。v0.9.6 で設定画面を
+このリポジトリは v0.24.0 を前提にしています。v0.9.6 で設定画面を
 タブ化し、キャッシュ再作成の対象を固定できるようにしました
 （固定は最大3件・先読み最大50ページ、自動は最大32件でページ数は
 設定画面で調整可能）。v0.9.7 では、スマートプレイリストの
@@ -262,6 +268,9 @@ v0.19.0〜v0.21.2 では、fidata で動作確認済みの値をデフォルト�
 各設定項目にデフォルト／元に戻す／やり直すを付けました。
 あわせて、クライアント環境が変わった場合の選択肢として
 DIDL圧縮（自動／強制有効）と Filter制限2・3を選べるようにしました。
+v0.24.0 では、設定画面の表示言語を日本語／英語で切り替えられる
+ようにしました（既定は日本語）。英語モードではスマートプレイリスト
+作成ツールは直接入力のみになり、既定表示名も言語に追随します。
 v0.23.2 では、スマートプレイリストの一括バックアップ／リストアで
 階層フォルダの設定・アイコン・ルートメニュー位置も
 バックアップ／リストアできるようにしました（旧形式の zip も
