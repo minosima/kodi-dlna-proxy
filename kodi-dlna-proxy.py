@@ -72,8 +72,19 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.24.0'
+VERSION = '0.24.8'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
+# v0.24.2: per-folder switch for path-judged
+# years: split into '(path)' folders (default,
+# previous behaviour) or merge into the same
+# decade/year folder.  The switch is shown only
+# when a decade/year/original level is selected.
+# v0.24.1: year diagnosis also counts albums
+# with no original release date, which are
+# Unknown at origdecade/origyear levels even
+# when the full year fallback chain finds a
+# year (diagnosis showed unknown 0 while the
+# client showed 307 unknown under origdecade).
 # v0.24.0: settings UI can be switched between
 # Japanese (default) and English (config
 # ui_language).  In English mode the smart
@@ -677,16 +688,19 @@ FILTER_DIDL_FIELDS = {
     'filter1': (
         'dc:title,upnp:class,upnp:artist,upnp:album,'
         'dc:date,upnp:originalTrackNumber,upnp:publisher,'
-        'upnp:episodeSeason,upnp:artwork,upnp:albumArtURI,res'),
+        'upnp:episodeSeason,upnp:artwork,upnp:albumArtURI,res,'
+        'res@sampleFrequency,res@bitsPerSample,res@nrAudioChannels,res@bitrate'),
     'filter2': (
         'dc:title,upnp:class,upnp:artist,upnp:album,'
         'dc:date,upnp:originalTrackNumber,'
-        'upnp:albumArtURI,res'),
+        'upnp:albumArtURI,res,'
+        'res@sampleFrequency,res@bitsPerSample,res@nrAudioChannels,res@bitrate'),
     'filter3': (
         'dc:title,upnp:class,upnp:artist,upnp:album,'
         'dc:date,upnp:originalTrackNumber,upnp:publisher,'
         'upnp:episodeSeason,upnp:artwork,upnp:albumArtURI,res,'
-        'res@protocolInfo,res@size,res@duration')}
+        'res@protocolInfo,res@size,res@duration,'
+        'res@sampleFrequency,res@bitsPerSample,res@nrAudioChannels,res@bitrate')}
 
 
 def decode_object_id(object_id):
@@ -943,6 +957,8 @@ class Proxy:
                        'filter_didl_mode': 'filter1',
                        'gzip_didl_mode': 'off',
                        'search_enabled': True,
+                       'sample_rate_title_enabled': True,
+                       'dsf_label_format': 'mhz',
                        'ui_language': 'ja',
                        'hierarchy_enabled': True,
                        'hierarchy_levels': ['decade',
@@ -1070,7 +1086,8 @@ class Proxy:
                         'path_fallback': bool(
                             self.config.get(
                                 'hierarchy_year_'
-                                'path_fallback', False))}]
+                                'path_fallback', False)),
+                        'path_year_split': True}]
                     try:
                         self._save_config(record=False)
                     except Exception:
@@ -1133,7 +1150,9 @@ class Proxy:
         'kodi_jsonrpc_username', 'kodi_jsonrpc_port',
         'registered_addons', 'ipv6_enabled',
         'filter_didl_mode', 'gzip_didl_mode',
-        'search_enabled', 'hierarchy_folders')
+        'search_enabled', 'sample_rate_title_enabled',
+        'dsf_label_format',
+        'hierarchy_folders')
     ITEM_DEFAULTS = {
         'pinned_pages': 20, 'auto_max': 32, 'auto_pages': 20}
 
@@ -2210,6 +2229,32 @@ class Proxy:
         log(f"settings: search enabled={bool(enabled)}")
         return {'search_enabled': bool(enabled)}
 
+    def sample_rate_title_enabled(self):
+        return bool(self.config.get(
+            'sample_rate_title_enabled', True))
+
+    def save_sample_rate_title_enabled(self, enabled):
+        with self.config_lock:
+            self.config['sample_rate_title_enabled'] = bool(enabled)
+            self._save_config()
+        log('settings: sample rate title '
+            f"enabled={bool(enabled)}")
+        return {'sample_rate_title_enabled': bool(enabled)}
+
+    def dsf_label_format(self):
+        fmt = str(self.config.get('dsf_label_format') or 'mhz')
+        return fmt if fmt in ('mhz', 'dsd') else 'mhz'
+
+    def save_dsf_label_format(self, fmt):
+        fmt = str(fmt or 'mhz')
+        if fmt not in ('mhz', 'dsd'):
+            raise ValueError('invalid DSF label format')
+        with self.config_lock:
+            self.config['dsf_label_format'] = fmt
+            self._save_config()
+        log(f'settings: DSF label format={fmt}')
+        return {'dsf_label_format': fmt}
+
     def ui_language(self):
         lang = str(self.config.get('ui_language') or 'ja')
         return lang if lang in ('ja', 'en') else 'ja'
@@ -2261,6 +2306,7 @@ class Proxy:
                 'hierarchy_year_dateadded_fallback', False)),
             'path_fallback': bool(self.config.get(
                 'hierarchy_year_path_fallback', False)),
+            'path_year_split': True,
             'playlist_path': ''}
 
     @staticmethod
@@ -2306,7 +2352,9 @@ class Proxy:
                 'dateadded_fallback': bool(item.get(
                     'dateadded_fallback', False)),
                 'path_fallback': bool(item.get(
-                    'path_fallback', False))})
+                    'path_fallback', False)),
+                'path_year_split': bool(item.get(
+                    'path_year_split', True))})
         return folders
 
     def hierarchy_folder(self, folder_id=None):
@@ -2407,7 +2455,9 @@ class Proxy:
                     'dateadded_fallback': bool(item.get(
                         'dateadded_fallback', False)),
                     'path_fallback': bool(item.get(
-                        'path_fallback', False))})
+                        'path_fallback', False)),
+                    'path_year_split': bool(item.get(
+                        'path_year_split', True))})
             # A duplicated folder shares the icon file;
             # copy it so deleting one icon cannot break
             # the other folder.
@@ -2464,6 +2514,8 @@ class Proxy:
             'dateadded_fallback':
                 folder['dateadded_fallback'],
             'path_fallback': folder['path_fallback'],
+            'path_year_split': bool(folder.get(
+                'path_year_split', True)),
             'playlist_path': folder.get('playlist_path')
                              or '',
             'icon': bool(self.hierarchy_icon_path(folder))}
@@ -2633,6 +2685,8 @@ class Proxy:
                     "ELSE '' END)")
         dateadded_on, path_on = \
             self.hierarchy_year_fallbacks(folder)
+        path_suffix = 'p' if (folder is None or bool(
+            folder.get('path_year_split', True))) else ''
         # Path candidates: bracketed dates in folder
         # names ([YYYY-MM-DD] etc.) are a deliberate
         # filing convention, so they rank above the
@@ -2661,13 +2715,13 @@ class Proxy:
                     r'\[(19\d\d|20[0-3]\d)\]'):
                 match = re.search(pattern, text)
                 if match:
-                    return match.group(1) + 'p'
+                    return match.group(1) + path_suffix
             return ''
         def path_bare_year(text):
             match = re.search(
                 r'(?<!\d)(?:19\d\d|20[0-3]\d)(?!\d)',
                 _path_text(text))
-            return match.group(0) + 'p' if match else ''
+            return match.group(0) + path_suffix if match else ''
         path_parts = []
         if 'strPath' in path_cols:
             path_parts.append("COALESCE(fp.strPath, '')")
@@ -3142,9 +3196,11 @@ class Proxy:
                 and int(text[:4]) > 0 else ''
         counts = {'total': 0, 'tag': 0, 'path_bracket': 0,
                   'dateadded': 0, 'path_bare': 0,
-                  'unknown': 0}
+                  'unknown': 0, 'orig_unknown': 0}
         for row in first.values():
             counts['total'] += 1
+            if not any(year_of(v) for v in row[3:5]):
+                counts['orig_unknown'] += 1
             tag = next((year_of(v) for v in row[3:9]
                         if year_of(v)), '')
             if tag:
@@ -3280,7 +3336,10 @@ class Proxy:
         depth = len(path)
         scope = self._hierarchy_playlist_scope(folder, host)
         cache_key = (object_id, start, count, tuple(levels),
+                     self.sample_rate_title_enabled(),
+                     self.dsf_label_format(),
                      self.hierarchy_year_fallbacks(folder),
+                     bool(folder.get('path_year_split', True)),
                      scope[2] if scope else '')
         now = time.time()
         cached = getattr(self, '_hierarchy_cache', None)
@@ -3459,7 +3518,56 @@ class Proxy:
                         'artist': (album_artist or ''
                                    if field == 'album'
                                    else ''),
+                        'id_album': (int(value)
+                                     if field == 'album'
+                                     and value.isdigit()
+                                     else None),
                         'art': art})
+                if field == 'album' and \
+                        self.sample_rate_title_enabled():
+                    try:
+                        album_ids = [int(c['id_album'])
+                                     for c in containers
+                                     if c.get('id_album')]
+                    except (TypeError, ValueError):
+                        album_ids = []
+                    if album_ids:
+                        try:
+                            marks = ','.join(
+                                '?' * len(album_ids))
+                            rates = {}
+                            for aid, rate, dpath, fname in conn.execute(
+                                    'SELECT s.idAlbum, '
+                                    's.iSampleRate, p.strPath, '
+                                    's.strFileName FROM song s '
+                                    'LEFT JOIN path p '
+                                    'ON p.idPath=s.idPath '
+                                    'WHERE s.idAlbum IN '
+                                    f'({marks}) ORDER BY '
+                                    's.idAlbum, '
+                                    'CASE WHEN (s.iTrack >> 16) '
+                                    '= 0 THEN 1 ELSE '
+                                    '(s.iTrack >> 16) END, '
+                                    'CASE WHEN (s.iTrack & 65535) '
+                                    '= 0 THEN 65535 ELSE '
+                                    '(s.iTrack & 65535) END, '
+                                    's.idSong', album_ids):
+                                rates.setdefault(
+                                    aid, (rate, dpath, fname))
+                            for c in containers:
+                                rate, dpath, fname = rates.get(
+                                    c.get('id_album'),
+                                    (0, '', ''))
+                                full = ((dpath or '')
+                                        + (fname or ''))
+                                hrate, bits = self._audio_format(full)
+                                label = self._audio_label(
+                                    hrate or rate, bits,
+                                    full.lower().endswith('.dsf'))
+                                if label and not c['title'].endswith(label):
+                                    c['title'] += label
+                        except Exception:
+                            pass
                 body = browse_response_body(
                     self._container_didl(containers),
                     len(containers), total, '0')
@@ -4704,6 +4812,281 @@ class Proxy:
             except Exception as exc:
                 log(f'could not save media URL map: {exc}')
 
+    def _audio_label(self, sample_rate, bits=None,
+                     is_dsf=False):
+        try:
+            rate = int(sample_rate)
+        except (TypeError, ValueError):
+            return ''
+        if rate <= 0:
+            return ''
+        if is_dsf and self.dsf_label_format() == 'dsd':
+            multiple = round(rate / 44100)
+            if multiple > 0:
+                return f' [DSD{multiple}]'
+        if rate >= 1000000:
+            text = f'{rate / 1000000:.1f}MHz'
+        else:
+            khz = rate / 1000
+            text = ((f'{khz:.0f}' if khz == int(khz)
+                     else f'{khz:.1f}'.rstrip('0')
+                     .rstrip('.')) + 'kHz')
+        if bits:
+            try:
+                bits = int(bits)
+            except (TypeError, ValueError):
+                bits = 0
+            if bits > 0:
+                text += f'/{bits}bit'
+        return f' [{text}]'
+
+    def _audio_format(self, path):
+        """(sample_rate, bits) from a local file header.
+
+        FLAC/WAV/AIFF/DSF headers only; results are
+        cached on disk keyed by path+mtime+size so
+        listing pages do not re-open every file.
+        Returns (0, 0) when unknown.
+        """
+        if not path or not path.startswith('/') \
+                or '://' in path:
+            return (0, 0)
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return (0, 0)
+        cache = getattr(self, '_audio_format_cache', None)
+        if cache is None:
+            cache = self._audio_format_cache = {}
+            cache_path = os.path.join(
+                self.args.cache_dir or '', 'audio-format.json')
+            self._audio_format_cache_path = cache_path
+            try:
+                with open(cache_path, encoding='utf-8') as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    cache.update(data)
+            except Exception:
+                pass
+        key = f'{path}|{int(stat.st_mtime)}|{stat.st_size}'
+        hit = cache.get(key)
+        if hit:
+            return (int(hit[0]), int(hit[1]))
+        rate, bits = 0, 0
+        try:
+            with open(path, 'rb') as fh:
+                head = fh.read(4096)
+            ext = os.path.splitext(path)[1].lower()
+            if head[:4] == b'fLaC' and len(head) >= 42:
+                b = head[8:42]
+                rate = (b[10] << 12) | (b[11] << 4) | (b[12] >> 4)
+                bits = (((b[12] & 1) << 4) | (b[13] >> 4)) + 1
+            elif head[:4] == b'RIFF' and head[8:12] == b'WAVE':
+                pos = 12
+                while pos + 8 <= len(head):
+                    chunk = head[pos:pos + 4]
+                    size = int.from_bytes(
+                        head[pos + 4:pos + 8], 'little')
+                    if chunk == b'fmt ' and size >= 16:
+                        body = head[pos + 8:pos + 8 + size]
+                        rate = int.from_bytes(body[4:8], 'little')
+                        bits = int.from_bytes(body[14:16], 'little')
+                        if (int.from_bytes(body[0:2], 'little')
+                                == 0xFFFE and size >= 40):
+                            valid = int.from_bytes(
+                                body[18:20], 'little')
+                            if valid:
+                                bits = valid
+                        break
+                    pos += 8 + size + (size & 1)
+            elif head[:4] == b'FORM' and head[8:12] in (
+                    b'AIFF', b'AIFC'):
+                pos = 12
+                while pos + 8 <= len(head):
+                    chunk = head[pos:pos + 4]
+                    size = int.from_bytes(
+                        head[pos + 4:pos + 8], 'big')
+                    if chunk == b'COMM' and size >= 18:
+                        body = head[pos + 8:pos + 8 + size]
+                        bits = int.from_bytes(body[6:8], 'big')
+                        exp = int.from_bytes(body[8:10], 'big')
+                        mant = int.from_bytes(body[10:18], 'big')
+                        if exp and mant:
+                            rate = int(mant * (2.0 ** (exp - 16383 - 63)))
+                        break
+                    pos += 8 + size + (size & 1)
+            elif head[:4] == b'DSD ' and len(head) >= 64:
+                rate = int.from_bytes(head[56:60], 'little')
+                bits = int.from_bytes(head[60:64], 'little')
+        except Exception:
+            rate, bits = 0, 0
+        cache[key] = [rate, bits]
+        try:
+            os.makedirs(os.path.dirname(
+                self._audio_format_cache_path), exist_ok=True)
+            tmp = self._audio_format_cache_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as fh:
+                json.dump(cache, fh)
+            os.replace(tmp, self._audio_format_cache_path)
+        except Exception:
+            pass
+        return (rate, bits)
+
+
+    def inject_audio_attrs(self, didl_text):
+        """Add sampleFrequency/nrAudioChannels to song res.
+
+        Kodi does not output these DIDL attributes even
+        when the Filter asks for them (verified
+        2026-12-29: res carries only duration and
+        protocolInfo), but its music DB has iSampleRate
+        and iChannels per song.  bitsPerSample is not
+        in the DB, so it is not added.  Items whose
+        ObjectID does not decode to musicdb://songs/<id>
+        are left untouched.
+        """
+        if not didl_text or ('<item' not in didl_text
+                            and '<container' not in didl_text):
+            return didl_text
+        try:
+            root = ET.fromstring(didl_text)
+        except ET.ParseError:
+            return didl_text
+        targets = {}
+        title_targets = {}
+        album_title_targets = {}
+        for elem in root.iter():
+            if local(elem.tag) not in ('item', 'container'):
+                continue
+            object_id = elem.get('id') or ''
+            decoded = decode_object_id(object_id)
+            title_elem = next(
+                (c for c in elem if local(c.tag) == 'title'),
+                None)
+            if local(elem.tag) == 'container':
+                match = re.search(r'musicdb://albums/(\d+)',
+                                  decoded)
+                if match and title_elem is not None:
+                    album_title_targets.setdefault(
+                        int(match.group(1)), []).append(title_elem)
+                continue
+            # Kodi song ObjectIDs vary by browse path:
+            # musicdb://songs/<id> in the songs list,
+            # musicdb://albums/<album>/-<disc>/<id>.flac
+            # ?albumid=<album> inside an album.
+            match = re.search(r'musicdb://songs/(\d+)',
+                              decoded) or re.search(
+                r'/(\d+)\.[A-Za-z0-9]+(?:\?|$)', decoded)
+            if not match:
+                continue
+            if title_elem is not None:
+                title_targets.setdefault(
+                    int(match.group(1)), []).append(title_elem)
+            for child in elem:
+                if local(child.tag) == 'res':
+                    targets.setdefault(int(match.group(1)),
+                                       []).append(child)
+                    break
+        if not targets and not album_title_targets:
+            return didl_text
+        db_path = self._music_db_path()
+        if db_path is None:
+            return didl_text
+        try:
+            uri = ('file:' + urllib.parse.quote(db_path)
+                   + '?mode=ro')
+            conn = sqlite3.connect(uri, uri=True, timeout=5)
+            try:
+                cols = {r[1] for r in conn.execute(
+                    'PRAGMA table_info(song)')}
+                if not {'iSampleRate', 'iChannels'} <= cols:
+                    return didl_text
+                ids = sorted(set(targets) | set(title_targets))
+                rows = []
+                if ids:
+                    marks = ','.join('?' * len(ids))
+                    rows = conn.execute(
+                        'SELECT s.idSong, s.iSampleRate, '
+                        's.iChannels, p.strPath, s.strFileName '
+                        'FROM song s LEFT JOIN path p '
+                        'ON p.idPath=s.idPath '
+                        f'WHERE s.idSong IN ({marks})',
+                        ids).fetchall()
+                album_rows = []
+                if album_title_targets and 'idAlbum' in cols:
+                    album_ids = sorted(album_title_targets)
+                    marks = ','.join('?' * len(album_ids))
+                    track_order = (
+                        'CASE WHEN (s.iTrack >> 16) = 0 THEN 1 '
+                        'ELSE (s.iTrack >> 16) END, '
+                        'CASE WHEN (s.iTrack & 65535) = 0 '
+                        'THEN 65535 ELSE (s.iTrack & 65535) END, '
+                        's.idSong' if 'iTrack' in cols else 's.idSong')
+                    album_rows = conn.execute(
+                        'SELECT s.idAlbum, s.iSampleRate, '
+                        'p.strPath, s.strFileName FROM song s '
+                        'LEFT JOIN path p ON p.idPath=s.idPath '
+                        f'WHERE s.idAlbum IN ({marks}) '
+                        f'ORDER BY s.idAlbum, {track_order}',
+                        album_ids).fetchall()
+            finally:
+                conn.close()
+        except Exception as exc:
+            log(f'audio attrs lookup failed: {exc}')
+            return didl_text
+        changed = False
+        show_title = self.sample_rate_title_enabled()
+        if show_title:
+            seen_albums = set()
+            for id_album, sample_rate, dir_path, file_name in album_rows:
+                if id_album in seen_albums:
+                    continue
+                seen_albums.add(id_album)
+                full = ((dir_path or '') + (file_name or ''))
+                rate, bits = self._audio_format(full)
+                label = self._audio_label(
+                    rate or sample_rate, bits,
+                    full.lower().endswith('.dsf'))
+                if not label:
+                    continue
+                for title_elem in album_title_targets.get(
+                        id_album, []):
+                    if title_elem.text and not title_elem.text.endswith(label):
+                        title_elem.text += label
+                        changed = True
+        for id_song, sample_rate, channels, dir_path, file_name in rows:
+            full = ((dir_path or '') + (file_name or ''))
+            rate, bits = self._audio_format(full)
+            if rate:
+                sample_rate = rate
+            if show_title:
+                label = self._audio_label(
+                    sample_rate, bits,
+                    full.lower().endswith('.dsf'))
+                if label:
+                    for title_elem in title_targets.get(
+                            id_song, []):
+                        if title_elem.text and not title_elem.text.endswith(label):
+                            title_elem.text += label
+                            changed = True
+            for res in targets.get(id_song, []):
+                if sample_rate and int(sample_rate) > 0 \
+                        and not res.get('sampleFrequency'):
+                    res.set('sampleFrequency',
+                            str(int(sample_rate)))
+                    changed = True
+                if bits and not res.get('bitsPerSample'):
+                    res.set('bitsPerSample', str(int(bits)))
+                    changed = True
+                if channels and int(channels) > 0 \
+                        and not res.get('nrAudioChannels'):
+                    res.set('nrAudioChannels',
+                            str(int(channels)))
+                    changed = True
+        if not changed:
+            return didl_text
+        return ET.tostring(root, encoding='unicode')
+
     def register_media_urls(self, didl_text):
         """Remember MD5 -> ObjectID for every res/art URL in a DIDL.
 
@@ -4942,7 +5325,7 @@ class Proxy:
                      and (not is_playlist or self.args.cache_playlists))
         splittable = (cacheable and '<id>' not in structure
                       and (not is_playlist or self.args.split_playlists))
-        key = (object_id, flag, filter_, start, count, sort)
+        key = (VERSION, self.sample_rate_title_enabled(), self.dsf_label_format(), object_id, flag, filter_, start, count, sort)
         t0 = time.perf_counter()
 
         if cacheable:
@@ -4996,6 +5379,7 @@ class Proxy:
             mode = 'passthrough' if is_playlist and not cacheable else 'single'
 
         self.known_totals[(object_id, filter_, sort)] = total
+        result = self.inject_audio_attrs(result)
         self.register_media_urls(result)
         body = browse_response_body(result, returned, total, update_id)
         if cacheable:
@@ -5417,7 +5801,7 @@ class Proxy:
                 if changed:
                     self.url_map.update(found)
                     self.url_map_dirty = True
-        return ''.join(parts)
+        return self.inject_audio_attrs(''.join(parts))
 
     def handle_browse(self, args, prefetch=False, host=None):
         """Coalesce duplicate in-flight requests; prefetch next pages."""
@@ -5489,7 +5873,7 @@ class Proxy:
                      and (not is_playlist or self.args.cache_playlists))
         if not cacheable:
             return self._browse_once(args, prefetch=prefetch)
-        key = (object_id, flag, filter_, start, count, sort)
+        key = (VERSION, self.sample_rate_title_enabled(), self.dsf_label_format(), object_id, flag, filter_, start, count, sort)
         with self.inflight_lock:
             entry = self.inflight.get(key)
             if entry is None:
@@ -5550,7 +5934,7 @@ class Proxy:
                 break
             next_args = dict(args)
             next_args['StartingIndex'] = str(next_start)
-            key = (object_id, next_args.get('BrowseFlag'), filter_,
+            key = (VERSION, self.sample_rate_title_enabled(), self.dsf_label_format(), object_id, next_args.get('BrowseFlag'), filter_,
                    next_start, count, sort)
             with self.prefetch_lock:
                 if key in self.prefetch_scheduled:
@@ -6289,6 +6673,19 @@ input[type=number]{width:100%;box-sizing:border-box}
 </select></label>
 <span class="note">デフォルト：有効</span> <span class="item-btns" data-item="search_enabled"></span></p>
 
+<h2>サンプリングレート表示</h2>
+<p class="note">アルバムフォルダ名（1トラック目の値）と曲名の末尾に、サンプリングレートとビット深度を「[96kHz/24bit]」のように付けます。KodiはDIDLにサンプリングレートを出力せず、fidataも属性表示に対応していないため、タイトルに付ける形です。タグ情報には頼らず、サンプリングレートはKodiの音楽DB、ビット深度はファイルのヘッダーから取得します（結果はキャッシュします）。変更は即時反映され、再起動は不要です。</p>
+<p><label>サンプリングレート表示 <select id="sampleRateTitleEnabled" onchange="saveSampleRateTitleEnabled()">
+<option value="on">有効</option>
+<option value="off">無効</option>
+</select></label>
+<span class="note">デフォルト：有効</span> <span class="item-btns" data-item="sample_rate_title_enabled"></span></p>
+<p><label>DSF表示形式 <select id="dsfLabelFormat" onchange="saveDsfLabelFormat()">
+<option value="mhz">[2.8MHz/1bit]形式</option>
+<option value="dsd">[DSD64]形式</option>
+</select></label>
+<span class="note">デフォルト：[2.8MHz/1bit]形式</span> <span class="item-btns" data-item="dsf_label_format"></span></p>
+
 <h2>プロキシ再起動</h2>
 <p class="note">設定を保存してからプロキシ自身を再起動します。再起動中は数秒間、閲覧と再生が止まります。</p>
 <p><button onclick="restartProxy()">プロキシを再起動</button></p>
@@ -6474,6 +6871,9 @@ const I18N_EN={
  "年代": "Decade",
  "年代・年の取得順は、オリジナル発売日→発売日→旧iYearです。オリジナル年代・オリジナル年はオリジナル発売日だけを使う段で、第1段に置くとオリジナル情報のある曲が先に分かれます（無い曲はその段では「不明」になり、下の段で年代等を置くとそちらで分かれます）。表示名称を空にすると、最初のフォルダは「年代別」、追加したフォルダは「階層フォルダ」に戻ります。": "Decade and year are obtained in the order: original release date → release date → legacy iYear. Original Decade and Original Year are levels that use only the original release date; placing one as the first level separates out songs that have original-release information first (songs without it become \\"Unknown\\" at that level, and if a decade or similar level is placed below, they are separated there). If the display name is left empty, the first folder reverts to \\"By Decade\\" and added folders revert to \\"Hierarchy Folder\\".",
  "年代・年の最終候補にパス中の年を使う（フォルダ名の[YYYY-MM-DD]形式を優先。誤判定があり得ます。使ったフォルダには「（パス）」と表示。変更で即時保存）": "Use the year in the path as the final fallback for decade/year (the [YYYY-MM-DD] form in folder names takes priority. Misjudgment is possible. Folders where it was used are shown with \\"(path)\\". Saved immediately on change)",
+ "フォルダ名（パス）で判定した年のフォルダ": "Folder for years judged from the folder name (path)",
+ "分割する（「（パス）」と表示）": "Split (shown with \\"(path)\\")",
+ "統一する（同じ年代・年に含める）": "Merge (included in the same decade/year)",
  "年代・年の最終候補にライブラリ追加日を使う（使ったフォルダには「（追加日）」と表示）": "Use the library date added as the final fallback for decade/year (folders where it was used are shown with \\"(date added)\\")",
  "年代別": "By Decade",
  "年判定の内訳を確認": "Check Year Determination Breakdown",
@@ -6494,6 +6894,10 @@ const I18N_EN={
  "検索": "Search",
  "検索設定を保存しました（即時反映）": "Search setting saved (applied immediately)",
  "検索（UPnP Search）": "Search (UPnP Search)",
+ "サンプリングレート表示": "Sample Rate Display",
+ "DSF表示形式": "DSF Label Format",
+ "DSF表示形式を保存しました（即時反映）": "DSF label format saved (applied immediately)",
+ "サンプリングレート表示設定を保存しました（即時反映）": "Sample rate display setting saved (applied immediately)",
  "注意：シャットダウンするとRaspberry Piが電源OFFになり、リモートでは操作不能になります。再び使うには、電源の入れ直しなど現地での操作が必要です。Kodiとプロキシも停止し、再生と閲覧はできなくなります。": "Caution: Shutting down turns the Raspberry Pi's power OFF, and it can no longer be operated remotely. To use it again, on-site action such as turning the power back on is required. Kodi and the proxy also stop, and playback and browsing become unavailable.",
  "無効": "Disabled",
  "画像・入力をクリア": "Clear Image and Input",
@@ -6680,7 +7084,7 @@ const I18N_PATTERNS=[
  [/^(\\d+)件選択中$/,'$1 selected'],
  [/^直近のKodi再起動時間（新しい順）: (.*)$/,(m)=>'Recent Kodi restart times (newest first): '+m[1].replace(/秒/g,'s')],
  [/^※ 先頭(\\d+)件のみ表示（全(\\d+)件）。「全て追加」は全件が対象です$/,'* Showing only the first $1 items (of $2 total). "Add all" applies to all items'],
- [/^ アルバム(\\d+)件中、タグの年 (\\d+)件／フォルダ名の日付\\[YYYY-MM-DD\\]等 (\\d+)件／ライブラリ追加日 (\\d+)件／パス中の年 (\\d+)件／不明 (\\d+)件（最終候補を両方使う場合の内訳）$/,' Of $1 albums: tag year $2 / folder-name date [YYYY-MM-DD] etc. $3 / library date added $4 / year in path $5 / unknown $6 (breakdown when both fallbacks are used)'],
+ [/^ アルバム(\\d+)件中、タグの年 (\\d+)件／フォルダ名の日付\\[YYYY-MM-DD\\]等 (\\d+)件／ライブラリ追加日 (\\d+)件／パス中の年 (\\d+)件／不明 (\\d+)件（最終候補を両方使う場合の内訳）／オリジナル発売日なし (\\d+)件（オリジナル年代・オリジナル年では不明）$/,' Of $1 albums: tag year $2 / folder-name date [YYYY-MM-DD] etc. $3 / library date added $4 / year in path $5 / unknown $6 (breakdown when both fallbacks are used) / no original release date $7 (Unknown at Original Decade/Year levels)'],
  [/^リストアしました: (\\d+)件、階層フォルダ (\\d+)件$/,'Restored: $1 items, $2 hierarchy folders'],
  [/^リストアしました: (\\d+)件$/,'Restored: $1 items'],
 ];
@@ -6789,7 +7193,7 @@ async function load(){
   applyI18n();
   $('name').value=c.name||'';$('name').placeholder=c.default_name;
   entries=c.entries||[];pinned=c.pinned_entries||[];$('pinnedPages').value=c.pinned_pages??20;$('autoMax').value=c.auto_max??32;$('autoPages').value=c.auto_pages??20;renderEntries();renderPinned();
-  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';$('searchEnabled').value=c.search_enabled===false?'off':'on';hierarchyFolders=c.hierarchy_folders||[];hierarchyPlaylists=c.playlists||[];renderHierarchyFolders();itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
+  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';$('searchEnabled').value=c.search_enabled===false?'off':'on';$('sampleRateTitleEnabled').value=c.sample_rate_title_enabled===false?'off':'on';$('dsfLabelFormat').value=c.dsf_label_format||'mhz';hierarchyFolders=c.hierarchy_folders||[];hierarchyPlaylists=c.playlists||[];renderHierarchyFolders();itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
   const ip=$('iconPreview');
   ip.style.display=c.icon?'block':'none';
   $('iconDropText').style.display=c.icon?'none':'';
@@ -7034,6 +7438,20 @@ async function saveSearchEnabled(){
     body:JSON.stringify({enabled})});
   msg(r.ok?'検索設定を保存しました（即時反映）':'保存に失敗しました');
 }
+async function saveSampleRateTitleEnabled(){
+  const enabled=$('sampleRateTitleEnabled').value==='on';
+  const r=await fetch('/settings/api/maintenance/sample-rate-title',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({enabled})});
+  msg(r.ok?'サンプリングレート表示設定を保存しました（即時反映）':'保存に失敗しました');
+}
+async function saveDsfLabelFormat(){
+  const format=$('dsfLabelFormat').value;
+  const r=await fetch('/settings/api/maintenance/dsf-label-format',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({format})});
+  msg(r.ok?'DSF表示形式を保存しました（即時反映）':'保存に失敗しました');
+}
 const HIERARCHY_FIELDS=[['origdecade','オリジナル年代'],['decade','年代'],['origyear','オリジナル年'],['year','年'],['artist','アーティスト'],['albumartist','アルバムアーティスト'],['genre','ジャンル'],['composer','作曲者'],['conductor','指揮者'],['album','アルバム']];
 let hierarchyFolders=[],hierarchyPlaylists=[];
 function hierarchyDisplayName(f){if(f.name)return f.name;if(f.display_name)return f.display_name;return uiLanguage==='en'?(f.id==='main'?'By Decade':'Hierarchy Folder'):(f.id==='main'?'年代別':'階層フォルダ');}
@@ -7097,7 +7515,7 @@ function renderHierarchyFolders(){
       HIERARCHY_FIELDS.forEach(([v,label])=>{
         const o=document.createElement('option');o.value=v;o.textContent=label;
         if(v===field)o.selected=true;sel.appendChild(o);});
-      sel.onchange=()=>{f.levels[i]=sel.value;};
+      sel.onchange=()=>{f.levels[i]=sel.value;renderHierarchyFolders();};
       d.appendChild(sel);
       [['↑',()=>{if(i>0){[f.levels[i-1],f.levels[i]]=[f.levels[i],f.levels[i-1]];renderHierarchyFolders();}}],
        ['↓',()=>{if(i<f.levels.length-1){[f.levels[i+1],f.levels[i]]=[f.levels[i],f.levels[i+1]];renderHierarchyFolders();}}],
@@ -7124,6 +7542,13 @@ function renderHierarchyFolders(){
       [['off','使わない'],['on','使う']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;if(!!f[key]===(v==='on'))o.selected=true;sel.appendChild(o);});
       sel.onchange=()=>{f[key]=sel.value==='on';saveHierarchyFolders();};
       p.appendChild(sel);card.appendChild(p);});
+    if(f.levels.some(v=>['decade','year','origdecade','origyear'].includes(v))){
+      const p=document.createElement('p');
+      p.appendChild(document.createTextNode('フォルダ名（パス）で判定した年のフォルダ '));
+      const sel=document.createElement('select');
+      [['split','分割する（「（パス）」と表示）'],['merge','統一する（同じ年代・年に含める）']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;if((f.path_year_split!==false)===(v==='split'))o.selected=true;sel.appendChild(o);});
+      sel.onchange=()=>{f.path_year_split=sel.value==='split';saveHierarchyFolders();};
+      p.appendChild(sel);card.appendChild(p);}
     const pd=document.createElement('p');
     const diagBtn=document.createElement('button');
     diagBtn.textContent='年判定の内訳を確認';
@@ -7133,7 +7558,7 @@ function renderHierarchyFolders(){
       const r=await fetch('/settings/api/hierarchy-folders/diagnose?id='+encodeURIComponent(f.id));
       const d=await r.json().catch(()=>({}));
       if(d.ok&&d.counts){const c=d.counts;
-        diagOut.textContent=' アルバム'+c.total+'件中、タグの年 '+c.tag+'件／フォルダ名の日付[YYYY-MM-DD]等 '+c.path_bracket+'件／ライブラリ追加日 '+c.dateadded+'件／パス中の年 '+c.path_bare+'件／不明 '+c.unknown+'件（最終候補を両方使う場合の内訳）';}
+        diagOut.textContent=' アルバム'+c.total+'件中、タグの年 '+c.tag+'件／フォルダ名の日付[YYYY-MM-DD]等 '+c.path_bracket+'件／ライブラリ追加日 '+c.dateadded+'件／パス中の年 '+c.path_bare+'件／不明 '+c.unknown+'件（最終候補を両方使う場合の内訳）／オリジナル発売日なし '+(c.orig_unknown||0)+'件（オリジナル年代・オリジナル年では不明）';}
       else diagOut.textContent=' '+(d.error||'確認に失敗しました');};
     pd.appendChild(diagBtn);pd.appendChild(diagOut);
     card.appendChild(pd);
@@ -7158,7 +7583,7 @@ function addHierarchyFolder(){
   hierarchyFolders.push({id:'new'+Date.now().toString(36),
     name:'',enabled:true,
     levels:['genre','decade','albumartist','album'],
-    dateadded_fallback:false,path_fallback:false,playlist_path:'',icon:false});
+    dateadded_fallback:false,path_fallback:false,path_year_split:true,playlist_path:'',icon:false});
   renderHierarchyFolders();
 }
 async function saveHierarchyFolders(){
@@ -8341,6 +8766,9 @@ class Handler(BaseHTTPRequestHandler):
                 'filter_didl_mode': self.proxy.filter_didl_mode(),
                 'gzip_didl_mode': self.proxy.gzip_didl_mode(),
                 'search_enabled': self.proxy.search_enabled(),
+                'sample_rate_title_enabled':
+                    self.proxy.sample_rate_title_enabled(),
+                'dsf_label_format': self.proxy.dsf_label_format(),
                 'ui_language': self.proxy.ui_language(),
                 'hierarchy_enabled':
                     self.proxy.hierarchy_enabled(),
@@ -8628,6 +9056,18 @@ class Handler(BaseHTTPRequestHandler):
                               'search'):
                     result = self.proxy.save_search_enabled(
                         json.loads(body or b'{}').get('enabled'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == ('/settings/api/maintenance/'
+                              'sample-rate-title'):
+                    result = self.proxy.save_sample_rate_title_enabled(
+                        json.loads(body or b'{}').get('enabled'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == ('/settings/api/maintenance/'
+                              'dsf-label-format'):
+                    result = self.proxy.save_dsf_label_format(
+                        json.loads(body or b'{}').get('format'))
                     self.send_json({'ok': True, **result})
                     return
                 elif path == ('/settings/api/maintenance/'
