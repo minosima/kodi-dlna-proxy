@@ -72,7 +72,7 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.24.8'
+VERSION = '0.24.9'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
 # v0.24.2: per-folder switch for path-judged
 # years: split into '(path)' folders (default,
@@ -1870,11 +1870,40 @@ class Proxy:
                 or not path.lower().endswith(('.xsp', '.tbn'))
                 or not os.path.isfile(path)):
             raise ValueError('invalid playlist file')
+        relative_path = os.path.relpath(path, base)
         os.remove(path)
-        log(f'settings: deleted playlist file '
-            f'{os.path.relpath(path, base)}')
+        log(f'settings: deleted playlist file {relative_path}')
+        removed_assignments = 0
+        if relative_path.lower().endswith('.xsp'):
+            # Drop virtual-folder assignments for the
+            # deleted playlist, plus any older orphans
+            # whose file is already gone (the playlist
+            # folder is reachable right now, so a
+            # missing file is a real orphan).
+            with self.config_lock:
+                assignments = (self.config.get(
+                    'virtual_assignments') or [])
+                kept = []
+                for item in assignments:
+                    item_path = str(
+                        (item or {}).get('path') or '')
+                    if item_path == relative_path or (
+                            item_path.lower().endswith('.xsp')
+                            and not os.path.isfile(
+                                os.path.join(base, item_path))):
+                        removed_assignments += 1
+                        continue
+                    kept.append(item)
+                if removed_assignments:
+                    self.config['virtual_assignments'] = kept
+                    self._save_config()
+            if removed_assignments:
+                log('settings: removed '
+                    f'{removed_assignments} virtual-folder '
+                    'assignment(s) for deleted playlists')
         self._invalidate_playlist_caches('deleted')
-        return {'deleted': os.path.relpath(path, base)}
+        return {'deleted': relative_path,
+                'removed_assignments': removed_assignments}
 
     # Hierarchy-folder settings ride along in the
     # playlist backup zip under this prefix, so old
