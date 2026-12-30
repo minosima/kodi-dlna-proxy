@@ -72,7 +72,7 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.24.9'
+VERSION = '0.25.3'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
 # v0.24.2: per-folder switch for path-judged
 # years: split into '(path)' folders (default,
@@ -6438,7 +6438,13 @@ padding:.2em .5em;font-size:1.6rem;font-weight:bold;white-space:nowrap}
 .vf-playlist{padding:.35em .5em;margin:.25em 0;border:1px solid #1d5b6b;border-radius:.4em;background:#081c26;cursor:grab}
 .vf-playlist.selected{border-color:#35c4d8;background:#0e7c86}
 .vf-head{display:flex;gap:.35em;align-items:center;flex-wrap:wrap}
-.big-btn{font-size:1.15em;padding:.7em 1.4em}
+.big-btn{font-size:1em;padding:.55em 1em}
+.toolbar{position:sticky;top:0;z-index:50;display:flex;gap:.5em;
+align-items:center;flex-wrap:wrap;background:#081c26;
+border:1px solid #1d5b6b;border-radius:.5em;padding:.5em .7em;
+margin:.6em 0}
+.toolbar .save-state{color:#9aa7ad;font-size:.9em;margin-left:auto}
+.toolbar button:disabled{opacity:.45}
 .move-btn{background:#b03030!important}
 .copy-btn{background:#2e8b57!important}
 .move-btn.added,.copy-btn.added{outline:3px solid #fff}
@@ -6516,6 +6522,13 @@ input[type=number]{width:100%;box-sizing:border-box}
 <button class="tabbtn" id="tabbtn-hierarchy" onclick="showTab('hierarchy')">階層フォルダ</button>
 <button class="tabbtn" id="tabbtn-maintenance" onclick="showTab('maintenance')">メンテナンス</button>
 <button class="tabbtn" id="tabbtn-shutdown" onclick="showTab('shutdown')">システムシャットダウン</button></p>
+<div class="toolbar" id="toolbar">
+<button onclick="toolbarReload()">再読み込み</button>
+<button id="toolbarUndo" onclick="toolbarUndo()">戻る</button>
+<button id="toolbarRedo" onclick="toolbarRedo()">進む</button>
+<span class="save-state" id="saveState">保存済み</span>
+<button class="primary" id="toolbarSave" onclick="toolbarSave()">保存</button>
+</div>
 <div class="tab active" id="tab-main">
 
 <h2>サーバー名とアイコン</h2>
@@ -6539,7 +6552,6 @@ input[type=number]{width:100%;box-sizing:border-box}
 <p>自動分の先読みページ数: <input type="number" id="autoPages" min="0" max="50"> <span class="item-btns" data-item="auto_pages"></span></p>
 <h2>固定するリスト（最大3件） <span class="item-btns" data-item="pinned_entries"></span></h2>
 <div id="pinned"></div>
-<p><button class="primary" onclick="save()">設定を保存</button></p>
 <h2>固定するリストを選ぶ（Kodiの階層から選ぶ）</h2>
 <p class="crumb" id="crumb2"></p>
 <div id="picker2">読み込み中…</div>
@@ -6561,8 +6573,8 @@ input[type=number]{width:100%;box-sizing:border-box}
 </section>
 <section class="tool-section">
 <h2>1.5 画像変換設定 <button onclick="imgConvAction('default',this)">デフォルト</button>
-<button id="imgConvUndoBtn" onclick="imgConvAction('undo',this)">元に戻す</button>
-<button id="imgConvRedoBtn" onclick="imgConvAction('redo',this)">やり直す</button></h2>
+<button id="imgConvUndoBtn" onclick="imgConvAction('undo',this)">戻る</button>
+<button id="imgConvRedoBtn" onclick="imgConvAction('redo',this)">進む</button></h2>
 <div class="image-drop" id="imageDrop" title="クリックして画像を選択">
 <span class="placeholder" id="imageDropText">ドラッグ＆ドロップ・クリックして選択も可能</span>
 <img id="imagePreview" alt="" style="display:none">
@@ -6585,6 +6597,8 @@ input[type=number]{width:100%;box-sizing:border-box}
 <p><button onclick="addRule()">＋ ルールを追加</button></p>
 <p><label class="field">条件の判定
 <select id="matchType"><option value="all">すべての条件に一致 (AND)</option><option value="one">いずれかの条件に一致 (OR)</option></select></label></p>
+<p><label class="field">同じフィールドのルールの結合
+<select id="sameFieldJoin"><option value="or">1つのルールに統合 (OR)</option><option value="and">ルールごとにAND</option></select></label></p>
 </section>
 <section class="tool-section">
 <h2>3. 表示順序と制限</h2>
@@ -6604,8 +6618,7 @@ input[type=number]{width:100%;box-sizing:border-box}
 </section>
 <section class="tool-section">
 <h2>Kodi側プレイリスト一覧</h2>
-<p><button onclick="loadPlaylistFiles()">一覧を更新</button>
-<a href="/settings/api/playlists/backup.zip"><button type="button">一括バックアップ（zip）</button></a></p>
+<p><a href="/settings/api/playlists/backup.zip"><button type="button">一括バックアップ（zip）</button></a></p>
 <p class="note">一括バックアップ（zip）には、スマートプレイリスト（.xsp / .tbn）に加えて、階層フォルダの設定（名前・段・アイコン・絞り込み等）とルートメニューでの位置も含まれます。リストアすると階層フォルダも戻ります。階層フォルダを含まない旧形式のzipもリストアできます。</p>
 <p>リストア用zip: <input type="file" id="restoreZip" accept=".zip,application/zip">
 <button onclick="restorePlaylists()">リストア</button></p>
@@ -6621,14 +6634,11 @@ input[type=number]{width:100%;box-sizing:border-box}
 
 <div class="tab" id="tab-vfolder">
 <h2>ルートメニュー管理</h2>
-<p class="note">スマートプレイリストの保存先は変えず、プロキシのルートメニュー表示だけを分類します。プレイリストをフォルダへドラッグ＆ドロップで移動できます。プレイリストは常時複数選択できます。選んでから上部の「移動先を選択」「コピー先を選択」を押し、フォルダを選ぶと実行されます。どのフォルダにも入っていないものは「未分類」に集まります。階層フォルダもここに表示され、表示位置の変更のみできます（内容の編集は階層フォルダタブで実施）。</p>
-<p><button class="big-btn" onclick="loadVirtualFolders()">再読み込み</button>
-<button id="vfolderMoveDestBtn" class="big-btn move-btn" onclick="vfSelectDestination('move')">移動先を選択</button>
+<p class="note">スマートプレイリストの保存先は変えず、プロキシのルートメニュー表示だけを分類します。プレイリストをフォルダ見出しへドラッグ＆ドロップで移動でき、Ctrlキー（MacはCommandキー）併用でコピーになります。プレイリストは常時複数選択でき、選択したままドラッグすると一括で移動・コピーできます。未分類のプレイリストも同じ操作です。選んでから上部の「移動先を選択」「コピー先を選択」を押し、フォルダを選ぶと実行されます。どのフォルダにも入っていないものは「未分類」に集まります。階層フォルダもここに表示され、表示位置の変更のみできます（内容の編集は階層フォルダタブで実施）。</p>
+<p><button id="vfolderMoveDestBtn" class="big-btn move-btn" onclick="vfSelectDestination('move')">移動先を選択</button>
 <button id="vfolderCopyDestBtn" class="big-btn copy-btn" onclick="vfSelectDestination('copy')">コピー先を選択</button>
 <span id="vfolderSelCount" class="note"></span></p>
-<p><button class="undoBtn" onclick="undoDrag()">戻る</button>
-<button class="redoBtn" onclick="redoDrag()">進む</button>
-<span class="note">ドラッグ＆ドロップ操作を10ステップまで戻せます</span></p>
+<p><span class="note">ドラッグ＆ドロップ操作は上部の「戻る／進む」で10ステップまで戻せます</span></p>
 <p>仮想フォルダ・割り当て・並び順: <span class="item-btns" data-item="virtual_tree"></span></p>
 <p>ダミーフォルダ名: <input type="text" id="dummyFolder" value="smart" onchange="vfSaveRootSettings()">
 <span class="item-btns" data-item="dummy_folder"></span> <span class="note">Kodi標準のプレイリストフォルダ配下。対象はこのフォルダ内のスマートプレイリストのみです</span></p>
@@ -6650,31 +6660,27 @@ input[type=number]{width:100%;box-sizing:border-box}
 <label>パスワード<br><input type="password" id="kodiRpcPassword" autocomplete="new-password" placeholder="(変更する場合のみ入力)" style="width:100%;box-sizing:border-box"></label>
 <label>ポート<br><input type="number" id="kodiRpcPort" min="1" max="65535" value="8080" style="width:100%;box-sizing:border-box"></label><span><span class="item-btns" data-item="kodi_jsonrpc_port"></span></span>
 </div>
-<p><button onclick="saveKodiCredentials()">認証情報を保存</button>
-<button class="danger" onclick="clearKodiCredentials()">認証情報を削除</button>
+<p><button class="danger" onclick="clearKodiCredentials()">認証情報を削除</button>
 <span class="note" id="kodiRpcState"></span></p>
 <p class="note">パスワードは設定ファイルに保存されます（ファイル権限は所有者のみ読み書き可にします）。設定画面自体に認証は無いため、LAN内のみで使う前提は従来どおりです。保存済みパスワードは画面へ表示しません。</p>
 <p>登録済みアドオン: <span class="item-btns" data-item="registered_addons"></span></p>
 <div id="registeredAddons"></div>
-<p><button onclick="loadKodiAddons()">アドオン一覧を取得</button>
-<button onclick="saveAddonRegistration()">登録を保存</button></p>
+<p><button onclick="loadKodiAddons()">アドオン一覧を取得</button></p>
 <div id="addonList"></div>
 
 </div>
 
 <div class="tab" id="tab-hierarchy">
 <h2>階層フォルダ（試作）</h2>
-<p class="note">ルートメニューに階層フォルダを表示し、その配下をKodiの音楽DB（MyMusic*.db）を読み取り専用で引いて、年代・アルバムアーティスト等の段で辿れるようにします。階層フォルダは複数登録でき、それぞれ表示名称・アイコン画像・段の組み合わせ・有効/無効を独立に持てます。判定はアルバム単位で、アルバムの1トラック目のタグで決まります（同じアルバムの曲は同じフォルダに入ります）。フォルダの数値はアルバム数です（アルバム自体の数値は曲数）。1トラック目とアルバム情報のどちらにも年が無いアルバムは「不明」に集まります。変更は「階層フォルダの設定を保存」で即時反映され、再起動は不要です。アイコン画像は保存済みのフォルダについて、下の枠へPNG/JPEG画像をドラッグ＆ドロップするか、枠をクリックしてファイルを選ぶと差し替わります。</p>
+<p class="note">ルートメニューに階層フォルダを表示し、その配下をKodiの音楽DB（MyMusic*.db）を読み取り専用で引いて、年代・アルバムアーティスト等の段で辿れるようにします。階層フォルダは複数登録でき、それぞれ表示名称・アイコン画像・段の組み合わせ・有効/無効を独立に持てます。判定はアルバム単位で、アルバムの1トラック目のタグで決まります（同じアルバムの曲は同じフォルダに入ります）。フォルダの数値はアルバム数です（アルバム自体の数値は曲数）。1トラック目とアルバム情報のどちらにも年が無いアルバムは「不明」に集まります。変更は上部の「保存」で即時反映され、再起動は不要です。アイコン画像は保存済みのフォルダについて、下の枠へPNG/JPEG画像をドラッグ＆ドロップするか、枠をクリックしてファイルを選ぶと差し替わります。</p>
 <p class="note">年代・年の取得順は、オリジナル発売日→発売日→旧iYearです。オリジナル年代・オリジナル年はオリジナル発売日だけを使う段で、第1段に置くとオリジナル情報のある曲が先に分かれます（無い曲はその段では「不明」になり、下の段で年代等を置くとそちらで分かれます）。表示名称を空にすると、最初のフォルダは「年代別」、追加したフォルダは「階層フォルダ」に戻ります。</p>
 <div id="hierarchyFolders"></div>
-<p><button onclick="addHierarchyFolder()">＋ 階層フォルダを追加</button>
-<button class="primary" onclick="saveHierarchyFolders()">階層フォルダの設定を保存</button></p>
+<p><button onclick="addHierarchyFolder()">＋ 階層フォルダを追加</button></p>
 </div>
 
 <div class="tab" id="tab-maintenance">
 <h2>IPv6対応</h2>
 <p><label><input type="checkbox" id="ipv6Enabled"> IPv6対応を有効にする（変更後はプロキシ再起動が必要）</label> <span class="item-btns" data-item="ipv6_enabled"></span></p>
-<p><button class="primary" onclick="save()">設定を保存</button></p>
 
 <h2>DIDL Filter制限</h2>
 <p class="note">プロキシからKodiへ一覧を要求するとき、必要なメタデータ項目だけを指定（Filter制限）して、最初から小さい応答を受け取ります。VPN経由など転送量が効く場面で一覧表示が軽くなります。変更は即時反映され、再起動は不要です。表示・並び替え・キュー追加・再生に影響が出た場合は、無効に戻してください。制限2は表示・再生に必要な項目のみに絞る強い制限、制限3は制限1に再生用属性の明示指定を加えたものです。制限2・3とも検証は不十分ですが、fidataでも動作（再生）しました。ただし制限3ではアルバムアートが更新されない場合があります。安全性の高い制限1をデフォルトにしています。</p>
@@ -6747,7 +6753,8 @@ input[type=number]{width:100%;box-sizing:border-box}
 window.addEventListener('error',e=>{const m=document.getElementById('msg');if(m)m.textContent='画面エラー: '+e.message;});
 let entries=[], pinned=[], stack=[{id:'0',title:'Kodi ルート'}], stack2=[{id:'0',title:'Kodi ルート'}], pickerData=null, picker2Data=null;
 let picker2Loaded=false;
-function showTab(name){try{sessionStorage.setItem('kodiProxyTab',name);}catch(e){}document.querySelectorAll('.tab').forEach(e=>e.classList.remove('active'));document.querySelectorAll('.tabbtn').forEach(e=>e.classList.remove('active'));$('tab-'+name).classList.add('active');$('tabbtn-'+name).classList.add('active');if(name==='cache'&&!picker2Loaded){picker2Loaded=true;showPicker2();}if(name==='tool')loadPlaylistFiles();if(name==='vfolder')loadVirtualFolders();}
+let currentTab='main';
+function showTab(name){currentTab=name;updateToolbar();try{sessionStorage.setItem('kodiProxyTab',name);}catch(e){}document.querySelectorAll('.tab').forEach(e=>e.classList.remove('active'));document.querySelectorAll('.tabbtn').forEach(e=>e.classList.remove('active'));$('tab-'+name).classList.add('active');$('tabbtn-'+name).classList.add('active');if(name==='cache'&&!picker2Loaded){picker2Loaded=true;showPicker2();}if(name==='tool')loadPlaylistFiles();if(name==='vfolder')loadVirtualFolders();}
 const $=id=>document.getElementById(id);
 
 let uiLanguage='__UI_LANGUAGE__';
@@ -6861,7 +6868,7 @@ const I18N_EN={
  "ランダム (Random)": "Random",
  "リストア": "Restore",
  "リストア用zip:": "Zip file to restore:",
- "ルートメニューに階層フォルダを表示し、その配下をKodiの音楽DB（MyMusic*.db）を読み取り専用で引いて、年代・アルバムアーティスト等の段で辿れるようにします。階層フォルダは複数登録でき、それぞれ表示名称・アイコン画像・段の組み合わせ・有効/無効を独立に持てます。判定はアルバム単位で、アルバムの1トラック目のタグで決まります（同じアルバムの曲は同じフォルダに入ります）。フォルダの数値はアルバム数です（アルバム自体の数値は曲数）。1トラック目とアルバム情報のどちらにも年が無いアルバムは「不明」に集まります。変更は「階層フォルダの設定を保存」で即時反映され、再起動は不要です。アイコン画像は保存済みのフォルダについて、下の枠へPNG/JPEG画像をドラッグ＆ドロップするか、枠をクリックしてファイルを選ぶと差し替わります。": "Shows hierarchy folders in the root menu; below them, Kodi's music database (MyMusic*.db) is queried read-only so you can browse by levels such as decade and album artist. Multiple hierarchy folders can be registered, each with its own display name, icon image, combination of levels, and enabled/disabled state. Classification is per album, determined by the tags of the album's first track (songs from the same album go into the same folder). The number shown for a folder is the album count (the number for an album itself is the track count). Albums with no year in either the first track or the album information are gathered under \\"Unknown\\". Changes take effect immediately with \\"Save Hierarchy Folder Settings\\"; no restart is needed. For a saved folder, the icon image can be replaced by dragging & dropping a PNG/JPEG image onto the frame below, or by clicking the frame and choosing a file.",
+ "ルートメニューに階層フォルダを表示し、その配下をKodiの音楽DB（MyMusic*.db）を読み取り専用で引いて、年代・アルバムアーティスト等の段で辿れるようにします。階層フォルダは複数登録でき、それぞれ表示名称・アイコン画像・段の組み合わせ・有効/無効を独立に持てます。判定はアルバム単位で、アルバムの1トラック目のタグで決まります（同じアルバムの曲は同じフォルダに入ります）。フォルダの数値はアルバム数です（アルバム自体の数値は曲数）。1トラック目とアルバム情報のどちらにも年が無いアルバムは「不明」に集まります。変更は上部の「保存」で即時反映され、再起動は不要です。アイコン画像は保存済みのフォルダについて、下の枠へPNG/JPEG画像をドラッグ＆ドロップするか、枠をクリックしてファイルを選ぶと差し替わります。": "Shows hierarchy folders in the root menu; below them, Kodi's music database (MyMusic*.db) is queried read-only so you can browse by levels such as decade and album artist. Multiple hierarchy folders can be registered, each with its own display name, icon image, combination of levels, and enabled/disabled state. Classification is per album, determined by the tags of the album's first track (songs from the same album go into the same folder). The number shown for a folder is the album count (the number for an album itself is the track count). Albums with no year in either the first track or the album information are gathered under \\"Unknown\\". Changes take effect immediately with \\"Save Hierarchy Folder Settings\\"; no restart is needed. For a saved folder, the icon image can be replaced by dragging & dropping a PNG/JPEG image onto the frame below, or by clicking the frame and choosing a file.",
  "ルートメニュー管理": "Root Menu Management",
  "ルート直下展開表示": "Expand at root level",
  "一括バックアップ（zip）": "Full Backup (zip)",
@@ -6885,6 +6892,12 @@ const I18N_EN={
  "全て追加しています…": "Adding all…",
  "再生回数": "Play Count",
  "再読み込み": "Reload",
+ "未分類へのコピーはできません": "Cannot copy into Unclassified",
+ "保存": "Save",
+ "保存済み": "Saved",
+ "未保存": "Unsaved changes",
+ "保存中…": "Saving…",
+ "このタブには戻る／進む履歴がありません": "This tab has no back/forward history",
  "再起動後の応答を確認できませんでした。少し待って画面を再読み込みしてください": "Could not confirm a response after the restart. Please wait a little and reload the page",
  "削除": "Delete",
  "削除に失敗しました": "Failed to delete",
@@ -7210,6 +7223,48 @@ const _nativeConfirm=window.confirm.bind(window);
 window.confirm=function(t){return _nativeConfirm(translateText(String(t)));};
 async function fetchJson(url,options){const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),20000);try{const r=await fetch(url,{...(options||{}),signal:ctl.signal});return await r.json();}finally{clearTimeout(timer);}}
 function msg(t){$('msg').textContent=translateText(String(t));}
+function setSaveState(t){const e=$('saveState');if(e)e.textContent=translateText(t);}
+function updateToolbar(){
+ const undo=$('toolbarUndo'),redo=$('toolbarRedo'),save=$('toolbarSave');
+ if(!undo)return;
+ const hasHistory=['vfolder','tool'].includes(currentTab);
+ undo.disabled=!hasHistory;redo.disabled=!hasHistory;
+ undo.title=hasHistory?'':'このタブには戻る／進む履歴がありません';
+ redo.title=undo.title;
+ save.disabled=(currentTab==='shutdown');
+}
+async function toolbarSave(){
+ setSaveState('保存中…');
+ try{
+  if(currentTab==='tool')await savePlaylistToKodi(false);
+  else if(currentTab==='vfolder')await saveVirtualFolders();
+  else if(currentTab==='addon'){await saveKodiCredentials();await saveAddonRegistration();}
+  else if(currentTab==='hierarchy')await saveHierarchyFolders();
+  else if(currentTab!=='shutdown')await save();
+  setSaveState('保存済み');
+ }catch(e){setSaveState('未保存');}
+}
+async function toolbarReload(){
+ await load();
+ if(currentTab==='vfolder')await loadVirtualFolders();
+ else if(currentTab==='tool')await loadPlaylistFiles();
+ else if(currentTab==='cache'&&picker2Loaded)showPicker2();
+ setSaveState('保存済み');
+}
+function toolbarUndo(){
+ if(currentTab==='vfolder')undoDrag();
+ else if(currentTab==='tool')imgConvAction('undo',null);
+}
+function toolbarRedo(){
+ if(currentTab==='vfolder')redoDrag();
+ else if(currentTab==='tool')imgConvAction('redo',null);
+}
+document.addEventListener('input',e=>{
+ if(e.target.closest&&e.target.closest('.tab'))setSaveState('未保存');
+});
+document.addEventListener('change',e=>{
+ if(e.target.closest&&e.target.closest('.tab'))setSaveState('未保存');
+});
 function renderKodiRestartHistory(history){
   const el=$('kodiRestartHistory');if(!el)return;
   el.textContent=(history&&history.length)
@@ -7377,7 +7432,7 @@ function renderItemButtons(){
  document.querySelectorAll('.item-btns').forEach(span=>{
   const key=span.dataset.item;span.innerHTML='';
   const counts=itemHistory[key]||[0,0];
-  [['デフォルト','default',false],['元に戻す','undo',!counts[0]],['やり直す','redo',!counts[1]]].forEach(([label,action,disabled])=>{
+  [['デフォルト','default',false],['戻る','undo',!counts[0]],['進む','redo',!counts[1]]].forEach(([label,action,disabled])=>{
    const b=document.createElement('button');b.textContent=label;b.disabled=disabled;
    b.onclick=()=>configItemAction(key,action,b);span.appendChild(b);
   });
@@ -7403,7 +7458,7 @@ async function configItemAction(key,action,button){
   headers:{'Content-Type':'application/json'},
   body:JSON.stringify({item:key,action})});
  const data=await r.json().catch(()=>({}));
- if(r.ok&&data.ok){showButtonToast(button,(button?button.textContent:'')+'実行しました');msg(action==='undo'?'元に戻しました':action==='redo'?'やり直しました':'デフォルトに戻しました');load();loadVirtualFolders();}
+ if(r.ok&&data.ok){showButtonToast(button,(button?button.textContent:'')+'実行しました');msg(action==='undo'?'戻しました':action==='redo'?'進めました':'デフォルトに戻しました');load();loadVirtualFolders();}
  else msg('失敗しました: '+(data.error||r.status));
 }
 let imgConvUndo=[],imgConvRedo=[],imgConvLast=null;
@@ -7788,13 +7843,14 @@ function vfSelectDestination(mode){
  $('vfolderCopyDestBtn').className='big-btn copy-btn'+(vfDestMode==='copy'?' added':'');
  msg(vfDestMode?(mode==='move'?'移動先のフォルダを選んでください':'コピー先のフォルダを選んでください'):'選択を解除しました');
 }
+function isCopyDrop(e){return !!(e&&(e.ctrlKey||e.metaKey||e.altKey));}
 function vfPlaylistRow(path,fromFolder){
  const d=document.createElement('div');d.className='vf-playlist';
  const isSel=vfSelection.some(x=>x.path===path&&x.from===fromFolder);
  if(isSel)d.classList.add('selected');
  if(vfMulti){const cb=document.createElement('input');cb.type='checkbox';cb.checked=isSel;cb.style.marginRight='.5em';d.appendChild(cb);}
  const _pn=document.createElement('span');_pn.dataset.noI18n='1';_pn.textContent=vfPlaylistName(path);d.appendChild(_pn);
- if(fromFolder){
+ {
   const handle=document.createElement('button');
   handle.textContent='ドラッグ＆ドロップで移動';handle.draggable=true;
   handle.style.marginLeft='.5em';
@@ -7810,7 +7866,7 @@ function vfPlaylistRow(path,fromFolder){
  d.ondragleave=()=>d.classList.remove('drop-target');
  d.ondrop=e=>{e.preventDefault();e.stopPropagation();d.classList.remove('drop-target');
   try{const data=JSON.parse(e.dataTransfer.getData('text/plain'));
-   if(data.kind==='playlist')vfDropBeforePlaylist(data.list,path,fromFolder);
+   if(data.kind==='playlist')vfDropBeforePlaylist(data.list,path,fromFolder,isCopyDrop(e));
   }catch(err){}};
  d.onclick=()=>{
   if(vfMulti){
@@ -7866,7 +7922,7 @@ function vfFolderNode(folder){
      rootOrder.splice(rootOrder.indexOf('vf:'+folder.id),0,d.key);
      saveVirtualFolders();}
    }
-   else vfMoveMany(d.list||[{path:d.path,from:d.from}],folder.id,false);
+   else vfMoveMany(d.list||[{path:d.path,from:d.from}],folder.id,isCopyDrop(e));
   }catch(err){}};
  if(!vfCollapsed.has(folder.id)){
   const children=document.createElement('div');children.className='vf-children';
@@ -7876,10 +7932,10 @@ function vfFolderNode(folder){
  }
  return wrap;
 }
-function vfDropBeforePlaylist(list,targetPath,targetFolder){
+function vfDropBeforePlaylist(list,targetPath,targetFolder,copy){
+ if(!targetFolder&&copy){msg('未分類へのコピーはできません');return;}
  pushDragHistory();
  if(!targetFolder){list.forEach(sel=>{if(sel.from)vfAssignments=vfAssignments.filter(a=>!(a.path===sel.path&&a.folder_id===sel.from));});vfSelection=[];saveVirtualFolders();return;}
- const copy=false;
  list.forEach(sel=>{
   if(!copy&&sel.from)vfAssignments=vfAssignments.filter(a=>!(a.path===sel.path&&a.folder_id===sel.from));
   vfAssignments=vfAssignments.filter(a=>!(a.path===sel.path&&a.folder_id===targetFolder));
@@ -8194,7 +8250,7 @@ function renderVirtualTree(){
  head.ondragleave=()=>head.classList.remove('drop-target');
  head.ondrop=e=>{e.preventDefault();head.classList.remove('drop-target');
   try{const d=JSON.parse(e.dataTransfer.getData('text/plain'));
-   if(d.kind==='playlist')vfMoveMany(d.list,'',false);
+   if(d.kind==='playlist'){if(isCopyDrop(e))msg('未分類へのコピーはできません');else vfMoveMany(d.list,'',false);}
    else if(d.kind==='rootnode'||d.kind==='folder'){
     const from=d.kind==='folder'?'vf:'+d.id:d.key;
     if(from!=='unclassified'){pushDragHistory();ensureRootOrder();
@@ -8448,6 +8504,14 @@ function buildXSP(){
  const limit=parseInt($('limitCount').value)||0;
  let xml=`<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n<smartplaylist type="${$('mediaType').value}">\n`;
  xml+=`    <name>${esc(name)}</name>\n    <match>${$('matchType').value}</match>\n`;
+ const mergedRules=new Map();
+ let ruleRowIndex=0;
+ const addRuleValues=(field,op,values)=>{
+  const key=($('sameFieldJoin')&&$('sameFieldJoin').value==='and')
+   ? field+'|'+op+'|'+(ruleRowIndex++) : field+'|'+op;
+  if(!mergedRules.has(key))mergedRules.set(key,{field,op,values:new Set()});
+  values.forEach(v=>mergedRules.get(key).values.add(v));
+ };
  document.querySelectorAll('.rule-row').forEach(row=>{
   const field=row.querySelector('.field').value;const op=row.querySelector('.operator').value;
   if(field==='artist'){
@@ -8461,11 +8525,20 @@ function buildXSP(){
    if(kanaS||kanaG){getFullVariations((kanaS+' '+kanaG).trim(),true).forEach(x=>v.add(x));}
    row.querySelector('.rawList').value.split('\\n').forEach(val=>{const line=val.trim();if(line){if(/[ぁ-ん]/.test(line))getFullVariations(line,false).forEach(x=>v.add(x));else v.add(line);}});
    }
-   if(v.size){xml+=`    <rule field="artist" operator="${op}">\n`;v.forEach(val=>xml+=`        <value>${esc(val)}</value>\n`);xml+=`    </rule>\n`;}
+   if(v.size)addRuleValues('artist',op,v);
   }else{
    const vals=row.querySelector('.ruleValue').value.split(',').map(v=>v.trim()).filter(v=>v);
-   if(vals.length){xml+=`    <rule field="${field}" operator="${op}">\n`;vals.forEach(v=>xml+=`        <value>${esc(v)}</value>\n`);xml+=`    </rule>\n`;}
+   if(vals.length)addRuleValues(field,op,vals);
   }
+ });
+ // Same field+operator rows merge into one rule:
+ // values in one rule are OR, separate rules are
+ // AND under match=all, which silently emptied
+ // playlists listing two artists in two rows.
+ mergedRules.forEach(rule=>{
+  xml+=`    <rule field="${rule.field}" operator="${rule.op}">\n`;
+  rule.values.forEach(val=>xml+=`        <value>${esc(val)}</value>\n`);
+  xml+=`    </rule>\n`;
  });
  if(limit>0)xml+=`    <limit>${limit}</limit>\n`;
  xml+=`    <order direction="${$('orderDir').value}">${$('orderField').value}</order>\n</smartplaylist>`;
@@ -8477,7 +8550,7 @@ function clearPlaylistForm(){
  $('imageInput').value='';const img=$('imagePreview');img.removeAttribute('src');img.style.display='none';$('imageDropText').style.display='';
  $('imgWidth').value=512;$('imgHeight').value=512;$('imgFormat').value='image/png';$('imgQuality').value=95;
  $('rulesContainer').innerHTML='';addRule();
- $('matchType').value='all';$('orderField').value='year';$('orderDir').value='descending';$('limitCount').value=0;
+ $('matchType').value='all';if($('sameFieldJoin'))$('sameFieldJoin').value='or';$('orderField').value='year';$('orderDir').value='descending';$('limitCount').value=0;
  updatePlaylistPreview();msg('画像と入力をクリアしました');
 }
 async function makeTbnBase64(){
