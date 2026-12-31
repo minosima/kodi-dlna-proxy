@@ -68,11 +68,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 DEFAULT_UPSTREAM = 'http://127.0.0.1:2008/ContentDirectory/control.xml'
 PROXY_UUID = str(uuid.uuid5(
     uuid.NAMESPACE_DNS, f'kodi-dlna-proxy@{socket.gethostname()}'))
+TRANSCODE_UUID = str(uuid.uuid5(
+    uuid.NAMESPACE_DNS,
+    f'kodi-dlna-proxy-transcode@{socket.gethostname()}'))
+# Per-format UDNs: clients cache the friendly name by
+# UDN, so switching AAC/MP3 under one UDN kept the
+# old (AAC) server name in the client list.
+TRANSCODE_UUIDS = {
+    fmt: str(uuid.uuid5(
+        uuid.NAMESPACE_DNS,
+        f'kodi-dlna-proxy-transcode-{fmt}@'
+        f'{socket.gethostname()}'))
+    for fmt in ('aac', 'mp3')}
 CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.25.3'
+VERSION = '0.28.0'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
 # v0.24.2: per-folder switch for path-judged
 # years: split into '(path)' folders (default,
@@ -959,6 +971,10 @@ class Proxy:
                        'search_enabled': True,
                        'sample_rate_title_enabled': True,
                        'dsf_label_format': 'mhz',
+                       'transcode_enabled': False,
+                       'transcode_format': 'aac',
+                       'transcode_bitrate': 256,
+                       'transcode_hide_standard': False,
                        'ui_language': 'ja',
                        'hierarchy_enabled': True,
                        'hierarchy_levels': ['decade',
@@ -2284,6 +2300,54 @@ class Proxy:
         log(f'settings: DSF label format={fmt}')
         return {'dsf_label_format': fmt}
 
+    def transcode_settings(self):
+        fmt = str(self.config.get('transcode_format') or 'aac')
+        if fmt not in ('aac', 'mp3'):
+            fmt = 'aac'
+        try:
+            bitrate = int(self.config.get(
+                'transcode_bitrate') or 256)
+        except (TypeError, ValueError):
+            bitrate = 256
+        return {
+            'enabled': bool(self.config.get(
+                'transcode_enabled')),
+            'format': fmt,
+            'bitrate': min(320, max(64, bitrate)),
+            'hide_standard': bool(self.config.get(
+                'transcode_hide_standard'))}
+
+    def save_transcode_settings(self, data):
+        fmt = str((data or {}).get('format') or 'aac')
+        if fmt not in ('aac', 'mp3'):
+            raise ValueError('unsupported transcode format')
+        try:
+            bitrate = int((data or {}).get('bitrate') or 256)
+        except (TypeError, ValueError):
+            raise ValueError('invalid bitrate')
+        if bitrate not in (128, 192, 256, 320):
+            raise ValueError('invalid bitrate')
+        with self.config_lock:
+            self.config['transcode_enabled'] = bool(
+                (data or {}).get('enabled'))
+            self.config['transcode_format'] = fmt
+            self.config['transcode_bitrate'] = bitrate
+            self.config['transcode_hide_standard'] = bool(
+                (data or {}).get('hide_standard'))
+            self._save_config()
+        if hasattr(self, '_browse_cache'):
+            self._browse_cache.clear()
+        for attr in ('ssdp', 'ssdp_transcode'):
+            responder = getattr(self, attr, None)
+            if responder is not None:
+                responder.refresh_visibility()
+        log(f"settings: transcode {self.transcode_settings()}")
+        return {'transcode': self.transcode_settings()}
+
+    def transcode_server_name(self):
+        fmt = self.transcode_settings()['format'].upper()
+        return f'{self.server_name()} ({fmt})'
+
     def ui_language(self):
         lang = str(self.config.get('ui_language') or 'ja')
         return lang if lang in ('ja', 'en') else 'ja'
@@ -2302,14 +2366,17 @@ class Proxy:
 
     HIERARCHY_FIELDS = ('origdecade', 'decade', 'origyear', 'year',
                         'artist', 'albumartist',
-                        'genre', 'composer', 'conductor', 'album')
+                        'genre', 'composer', 'conductor',
+                        'smartplaylist', 'album')
     HIERARCHY_LABELS = {'origdecade': 'オリジナル年代',
                         'decade': '年代',
                         'origyear': 'オリジナル年', 'year': '年',
                         'artist': 'アーティスト',
                         'albumartist': 'アルバムアーティスト',
                         'genre': 'ジャンル', 'composer': '作曲者',
-                        'conductor': '指揮者', 'album': 'アルバム'}
+                        'conductor': '指揮者',
+                        'smartplaylist': 'スマートプレイリスト選択',
+                        'album': 'アルバム'}
 
     def _clean_hierarchy_levels(self, levels):
         cleaned = []
@@ -2336,7 +2403,9 @@ class Proxy:
             'path_fallback': bool(self.config.get(
                 'hierarchy_year_path_fallback', False)),
             'path_year_split': True,
-            'playlist_path': ''}
+            'playlist_path': '',
+            'smartplaylist_path': '',
+            'smartplaylist_display': 'direct'}
 
     @staticmethod
     def _clean_playlist_path(value):
@@ -2371,6 +2440,13 @@ class Proxy:
             folders.append({
                 'playlist_path': self._clean_playlist_path(
                     item.get('playlist_path')),
+                'smartplaylist_path':
+                    self._clean_playlist_path(
+                        item.get('smartplaylist_path')),
+                'smartplaylist_display': (
+                    'show' if item.get(
+                        'smartplaylist_display') == 'show'
+                    else 'direct'),
                 'id': fid,
                 'name': str(item.get('name') or '')
                         .strip()[:128],
@@ -2384,6 +2460,18 @@ class Proxy:
                     'path_fallback', False)),
                 'path_year_split': bool(item.get(
                     'path_year_split', True))})
+        for folder in folders:
+            # Migrate the old top-level playlist filter
+            # into a smartplaylist level at the top.
+            if folder.get('playlist_path') and \
+                    'smartplaylist' not in folder['levels']:
+                folder['levels'] = (
+                    ['smartplaylist']
+                    + folder['levels'])[:6]
+                if not folder.get('smartplaylist_path'):
+                    folder['smartplaylist_path'] = \
+                        folder['playlist_path']
+            folder['playlist_path'] = ''
         return folders
 
     def hierarchy_folder(self, folder_id=None):
@@ -2474,6 +2562,13 @@ class Proxy:
                     'playlist_path':
                         self._clean_playlist_path(
                             item.get('playlist_path')),
+                    'smartplaylist_path':
+                        self._clean_playlist_path(
+                            item.get('smartplaylist_path')),
+                    'smartplaylist_display': (
+                        'show' if item.get(
+                            'smartplaylist_display')
+                        == 'show' else 'direct'),
                     'id': fid,
                     'name': str(item.get('name') or '')
                             .strip()[:128],
@@ -2547,6 +2642,11 @@ class Proxy:
                 'path_year_split', True)),
             'playlist_path': folder.get('playlist_path')
                              or '',
+            'smartplaylist_path':
+                folder.get('smartplaylist_path') or '',
+            'smartplaylist_display':
+                folder.get('smartplaylist_display')
+                or 'direct',
             'icon': bool(self.hierarchy_icon_path(folder))}
 
     def save_hierarchy(self, enabled, levels,
@@ -3261,7 +3361,8 @@ class Proxy:
                 'dateadded_fallback': dateadded_on,
                 'path_fallback': path_on}
 
-    def _hierarchy_playlist_scope(self, folder, host):
+    def _hierarchy_playlist_scope(self, folder, host,
+                                  playlist_path=None):
         """Album/song ids a folder is scoped to, or None.
 
         None means no playlist selected (whole library).
@@ -3280,7 +3381,8 @@ class Proxy:
         cache key drops stale pages when contents move.
         """
         path = self._clean_playlist_path(
-            folder.get('playlist_path'))
+            playlist_path if playlist_path is not None
+            else folder.get('playlist_path'))
         if not path:
             return None
         stamp = ''
@@ -3363,13 +3465,31 @@ class Proxy:
                 self._container_didl([]), 0, 0, '0')
         levels = self.hierarchy_levels(folder)
         depth = len(path)
-        scope = self._hierarchy_playlist_scope(folder, host)
+        if depth < len(levels) and \
+                levels[depth] == 'smartplaylist' and \
+                folder.get('smartplaylist_display') \
+                != 'show':
+            chosen = folder.get('smartplaylist_path') or ''
+            if not chosen:
+                return browse_response_body(
+                    self._container_didl([]), 0, 0, '0')
+            path = path + [['smartplaylist', chosen]]
+            depth = len(path)
+        scopes = []
+        for field, value in path:
+            if field == 'smartplaylist':
+                level_scope = \
+                    self._hierarchy_playlist_scope(
+                        folder, host, playlist_path=value)
+                if level_scope is not None:
+                    scopes.append(level_scope)
+        scope = scopes[0] if scopes else None
         cache_key = (object_id, start, count, tuple(levels),
                      self.sample_rate_title_enabled(),
                      self.dsf_label_format(),
                      self.hierarchy_year_fallbacks(folder),
                      bool(folder.get('path_year_split', True)),
-                     scope[2] if scope else '')
+                     '|'.join(sc[2] for sc in scopes))
         now = time.time()
         cached = getattr(self, '_hierarchy_cache', None)
         if cached is None:
@@ -3391,9 +3511,11 @@ class Proxy:
                                           folder)
             conds, params = [], []
             for field, value in path:
+                if field == 'smartplaylist':
+                    continue
                 conds.append(f'{exprs[field]} = ?')
                 params.append(value)
-            if scope is not None:
+            for scope_index, scope in enumerate(scopes):
                 # Album-unit scope: playlist songs pull in
                 # their whole album; songs without an
                 # album are included individually.
@@ -3411,21 +3533,22 @@ class Proxy:
                             album_ids.add(aid)
                             song_ids.discard(sid)
                 conn.execute(
-                    'CREATE TEMP TABLE hier_scope_album '
+                    f'CREATE TEMP TABLE hier_scope_album_{scope_index} '
                     '(id INTEGER PRIMARY KEY)')
                 conn.execute(
-                    'CREATE TEMP TABLE hier_scope_song '
+                    f'CREATE TEMP TABLE hier_scope_song_{scope_index} '
                     '(id INTEGER PRIMARY KEY)')
                 conn.executemany(
-                    'INSERT OR IGNORE INTO hier_scope_album '
+                    f'INSERT OR IGNORE INTO hier_scope_album_{scope_index} '
                     'VALUES (?)', [(a,) for a in album_ids])
                 conn.executemany(
-                    'INSERT OR IGNORE INTO hier_scope_song '
+                    f'INSERT OR IGNORE INTO hier_scope_song_{scope_index} '
                     'VALUES (?)', [(x,) for x in song_ids])
                 conds.append(
                     '(s.idAlbum IN (SELECT id FROM '
-                    'hier_scope_album) OR s.idSong IN '
-                    '(SELECT id FROM hier_scope_song))')
+                    f'hier_scope_album_{scope_index}) '
+                    'OR s.idSong IN (SELECT id FROM '
+                    f'hier_scope_song_{scope_index}))')
             where = ('WHERE ' + ' AND '.join(conds)) if conds else ''
             # ft = the album's first track.  Kodi packs
             # iTrack as disc<<16 | track (disc 0 = unset,
@@ -3454,6 +3577,39 @@ class Proxy:
                     + first_order + ' LIMIT 1) '
                     'LEFT JOIN path fp ON fp.idPath=ft.idPath '
                     + where)
+            if depth < len(levels) and \
+                    levels[depth] == 'smartplaylist':
+                chosen = folder.get(
+                    'smartplaylist_path') or ''
+                catalog = [i for i in
+                           self.playlist_catalog()
+                           if i['path'] == chosen]
+                total = len(catalog)
+                page = (catalog[start:start + count]
+                        if count > 0 else catalog[start:])
+                containers = []
+                for item in page:
+                    art = None
+                    if item.get('has_tbn') and host:
+                        art = ('http://' + host
+                               + '/settings/api/playlists/tbn'
+                               '?path=' + urllib.parse.quote(
+                                   item['path']))
+                    containers.append({
+                        'id': self._hierarchy_object_id(
+                            path + [['smartplaylist',
+                                     item['path']]],
+                            folder['id']),
+                        'parent': object_id,
+                        'title': item['name'],
+                        'class': ('object.container'
+                                  '.playlistContainer'),
+                        'art': art})
+                body = browse_response_body(
+                    self._container_didl(containers),
+                    len(containers), total, '0')
+                cached[cache_key] = (now, body)
+                return body
             if depth < len(levels):
                 field = levels[depth]
                 expr = exprs[field]
@@ -5206,12 +5362,89 @@ class Proxy:
                 self.res_path_by_object[object_id] = res_path
         return res_found
 
-    def rewrite_media_urls(self, body, host):
+    LOSSLESS_EXTS = ('flac', 'wav', 'aiff', 'aif', 'dsf',
+                     'dff', 'ape', 'wv', 'tta', 'alac')
+
+    def rewrite_media_urls(self, body, host,
+                           transcode=False):
         """Point MD5 media URLs in a Browse response at this proxy."""
         if not self.args.rewrite_media_urls:
             return body
         if not host or not re.fullmatch(r'[A-Za-z0-9.\-:\[\]]+', host):
             host = f'{self.advertise_ip}:{self.args.port}'
+        if transcode:
+            settings = self.transcode_settings()
+            mime = ('audio/mp4' if settings['format'] == 'aac'
+                    else 'audio/mpeg')
+            exts = '|'.join(self.LOSSLESS_EXTS)
+            # Browse bodies carry DIDL escaped inside the
+            # SOAP Result: &lt;res protocolInfo=&quot;...&quot;&gt;
+            pattern = re.compile(
+                rb'(&lt;res .*?protocolInfo=&quot;http-get:\*:)'
+                rb'[^":&]+'
+                rb'(:.*?&quot;.*?&gt;)'
+                rb'(https?://[^/\s<]+/)'
+                rb'((?:[^/\s<]{1,8}/)?[0-9a-fA-F]{32}/[^<\s]*?\.(?:'
+                + exts.encode() + rb'))(&lt;)',
+                re.IGNORECASE)
+            def _sub(match):
+                return (match.group(1) + mime.encode()
+                        + match.group(2)
+                        + b'http://' + host.encode()
+                        + b'/transcode-media/'
+                        + match.group(4) + match.group(5))
+            body, tcount = pattern.subn(_sub, body)
+            log(f'transcode URLs in Browse: {tcount}')
+            if True:
+                # Title labels show the converted form on
+                # this server: [AAC 48kHz/256kbps].  Only
+                # items whose res was rewritten (lossless)
+                # are relabelled; others keep their label.
+                def _label_for(old):
+                    # 44.1kHz-family sources stay 44.1kHz,
+                    # 48kHz-family stay 48kHz.
+                    rate = '48kHz'
+                    m = re.search(
+                        rb'\[([0-9.]+)(kHz|MHz)', old)
+                    if m:
+                        value = float(m.group(1))
+                        if m.group(2) == b'MHz':
+                            value *= 1000
+                        while value > 48:
+                            value /= 2
+                        if abs(value - 44.1) < 0.2:
+                            rate = '44.1kHz'
+                    return (f"[{settings['format'].upper()} "
+                            f"{rate}/"
+                            f"{settings['bitrate']}kbps]"
+                            ).encode()
+                label_re = re.compile(
+                    rb'\[(?:[0-9.]+(?:kHz|MHz)(?:/[0-9]+bit)?'
+                    rb'|DSD[0-9]+)\]')
+                def _item(match):
+                    chunk = match.group(0)
+                    if b'/transcode-media/' not in chunk:
+                        return chunk
+                    m = label_re.search(chunk)
+                    if m:
+                        return (chunk[:m.start()]
+                                + _label_for(m.group(0))
+                                + chunk[m.end():])
+                    return chunk
+                body = re.sub(
+                    rb'&lt;item .*?&lt;/item&gt;', _item,
+                    body, flags=re.DOTALL)
+                def _container(match):
+                    chunk = match.group(0)
+                    m = label_re.search(chunk)
+                    if m:
+                        return (chunk[:m.start()]
+                                + _label_for(m.group(0))
+                                + chunk[m.end():])
+                    return chunk
+                body = re.sub(
+                    rb'&lt;container .*?&lt;/container&gt;',
+                    _container, body, flags=re.DOTALL)
         body, count = MEDIA_URL_RE.subn(
             b'http://' + host.encode() + rb'/\1', body)
         self.media_rewritten_total += count
@@ -5220,7 +5453,8 @@ class Proxy:
             log(f'rewrote {count} media URLs in a Browse response')
         return body
 
-    def _media_attempt(self, handler, path=None):
+    def _media_attempt(self, handler, path=None,
+                       strip_range=False):
         parsed = urllib.parse.urlparse(self.upstream.cd_control)
         conn = http.client.HTTPConnection(
             parsed.hostname, parsed.port or 80, timeout=30)
@@ -5228,12 +5462,152 @@ class Proxy:
         for name in ('Range', 'If-Range', 'If-Modified-Since',
                      'If-None-Match', 'transferMode.dlna.org',
                      'getcontentFeatures.dlna.org', 'User-Agent'):
+            if strip_range and name in ('Range', 'If-Range'):
+                continue
             value = handler.headers.get(name)
             if value:
                 headers[name] = value
         conn.request(handler.command, path or handler.path,
                      headers=headers)
         return conn, conn.getresponse()
+
+    @staticmethod
+    def _source_sample_rate(head):
+        try:
+            if head[:4] == b'fLaC' and len(head) >= 22:
+                return int.from_bytes(
+                    head[18:21], 'big') >> 4
+            if head[:4] == b'RIFF' and len(head) >= 28:
+                return int.from_bytes(
+                    head[24:28], 'little')
+            if head[:4] == b'DSD ' and len(head) >= 56:
+                return int.from_bytes(
+                    head[52:56], 'little') // 64
+        except Exception:
+            pass
+        return 0
+
+    def serve_transcode_media(self, handler, md5,
+                              upstream_path):
+        settings = self.transcode_settings()
+        fmt = settings['format']
+        log(f'transcode {md5[:8]} start format={fmt} '
+            f"bitrate={settings['bitrate']}k")
+        try:
+            conn, resp = self._media_attempt(
+                handler, upstream_path, strip_range=True)
+            log(f'transcode {md5[:8]} upstream '
+                f'status={resp.status} '
+                f"type={resp.getheader('Content-Type')}")
+        except Exception as exc:
+            log(f'transcode {md5[:8]} upstream failed: {exc}')
+            handler.send_body(b'upstream error\n',
+                              'text/plain', status=502)
+            return
+        if resp.status not in (200, 206):
+            resp.read()
+            conn.close()
+            handler.send_body(b'not found\n', 'text/plain',
+                              status=404)
+            return
+        head = resp.read(65536)
+        source_rate = self._source_sample_rate(head)
+        # Keep 44.1kHz-family sources at 44.1kHz and
+        # 48kHz-family at 48kHz; higher rates fold
+        # down by halving to the family rate.
+        out_rate = 48000
+        if source_rate:
+            rate = source_rate
+            while rate > 48000:
+                rate //= 2
+            if rate in (44100, 48000):
+                out_rate = rate
+        log(f'transcode {md5[:8]} source_rate='
+            f'{source_rate} out_rate={out_rate}')
+        codec = 'aac' if fmt == 'aac' else 'libmp3lame'
+        out_format = 'adts' if fmt == 'aac' else 'mp3'
+        cmd = ['ffmpeg', '-v', 'error',
+               '-probesize', '32768',
+               '-analyzeduration', '0',
+               '-i', 'pipe:0',
+               '-vn', '-c:a', codec,
+               '-b:a', f"{settings['bitrate']}k",
+               '-ar', str(out_rate),
+               '-flush_packets', '1',
+               '-f', out_format, 'pipe:1']
+        try:
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE)
+        except OSError as exc:
+            conn.close()
+            log(f'transcode {md5[:8]} ffmpeg unavailable: '
+                f'{exc}')
+            handler.send_body(b'ffmpeg unavailable\n',
+                              'text/plain', status=502)
+            return
+        def feed():
+            try:
+                if head:
+                    proc.stdin.write(head)
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    proc.stdin.write(chunk)
+            except (BrokenPipeError, ConnectionResetError,
+                    OSError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                conn.close()
+        threading.Thread(target=feed, daemon=True).start()
+        def drain_stderr():
+            try:
+                tail = proc.stderr.read().decode(
+                    'utf-8', 'replace').strip()
+                if tail:
+                    log(f'transcode {md5[:8]} ffmpeg: '
+                        f'{tail[-300:]}')
+            except Exception:
+                pass
+        threading.Thread(target=drain_stderr,
+                         daemon=True).start()
+        handler.send_response(200)
+        handler.send_header(
+            'Content-Type',
+            'audio/aac' if fmt == 'aac' else 'audio/mpeg')
+        handler.send_header('Connection', 'close')
+        handler.send_header('Accept-Ranges', 'none')
+        handler.send_header('transferMode.dlna.org',
+                            'Streaming')
+        handler.send_header(
+            'contentFeatures.dlna.org',
+            'DLNA.ORG_OP=00;DLNA.ORG_CI=1;'
+            'DLNA.ORG_FLAGS=01700000000000000000000000000000')
+        handler.close_connection = True
+        handler.end_headers()
+        sent = 0
+        try:
+            if handler.command != 'HEAD':
+                while True:
+                    chunk = proc.stdout.read1(16384)
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+                    sent += len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        log(f'transcode {md5[:8]} done bytes={sent}')
 
     def serve_media(self, handler, md5):
         """Stream a media URL from Kodi, warming its map entry on 404."""
@@ -6000,7 +6374,8 @@ def icon_list(icon):
             '</icon></iconList>')
 
 
-def device_description(name, icon=None, eventing=False):
+def device_description(name, icon=None, eventing=False,
+                       uuid=None, prefix=''):
     esc = html.escape
     return f'''<?xml version="1.0" encoding="utf-8"?>
 <root xmlns="urn:schemas-upnp-org:device-1-0">
@@ -6012,22 +6387,22 @@ def device_description(name, icon=None, eventing=False):
 <modelDescription>DLNA proxy in front of Kodi</modelDescription>
 <modelName>Kodi DLNA Proxy</modelName>
 <modelNumber>0.8.5</modelNumber>
-<UDN>uuid:{PROXY_UUID}</UDN>
+<UDN>uuid:{uuid or PROXY_UUID}</UDN>
 {icon_list(icon)}
 <dlna:X_DLNADOC xmlns:dlna="urn:schemas-dlna-org:device-1-0">DMS-1.50</dlna:X_DLNADOC>
 <serviceList>
 <service>
 <serviceType>{CD_TYPE}</serviceType>
 <serviceId>urn:upnp-org:serviceId:ContentDirectory</serviceId>
-<SCPDURL>/ContentDirectory/description.xml</SCPDURL>
-<controlURL>/ContentDirectory/control</controlURL>
+<SCPDURL>{prefix}/ContentDirectory/description.xml</SCPDURL>
+<controlURL>{prefix}/ContentDirectory/control</controlURL>
 {'<eventSubURL>/ContentDirectory/event</eventSubURL>' if eventing else ''}
 </service>
 <service>
 <serviceType>{CM_TYPE}</serviceType>
 <serviceId>urn:upnp-org:serviceId:ConnectionManager</serviceId>
-<SCPDURL>/ConnectionManager/description.xml</SCPDURL>
-<controlURL>/ConnectionManager/control</controlURL>
+<SCPDURL>{prefix}/ConnectionManager/description.xml</SCPDURL>
+<controlURL>{prefix}/ConnectionManager/control</controlURL>
 {'<eventSubURL>/ConnectionManager/event</eventSubURL>' if eventing else ''}
 </service>
 </serviceList>
@@ -6141,55 +6516,130 @@ def cm_scpd():
 # --------------------------------------------------------------------- SSDP
 
 class SsdpResponder(threading.Thread):
-    def __init__(self, advertise_ip, port, name, bind_ip=''):
+    def __init__(self, advertise_ip, port, name, bind_ip='',
+                 uuid=None, location_path='/description.xml',
+                 visible=None):
         super().__init__(daemon=True)
         self.advertise_ip = advertise_ip
         self.bind_ip = bind_ip or ''
         self.port = port
         self.name = name
-        self.location = f'http://{advertise_ip}:{port}/description.xml'
+        self.uuid = uuid or PROXY_UUID
+        self.location_path = location_path
+        self.visible = visible
+        self._visible_state = None
+        self.location = (f'http://{advertise_ip}:{port}'
+                         f'{location_path}')
         # Advertise only the device itself, not the ContentDirectory /
         # ConnectionManager service types: Kodi on the same host
         # advertises those too, and fidata was observed to drop Kodi
         # from its server list while this proxy was running.
         self.targets = [
             'upnp:rootdevice',
-            f'uuid:{PROXY_UUID}',
+            f'uuid:{self.uuid}',
             MS_TYPE,
         ]
         self.sock = None
         self.last_notify = 0.0
+        # One socket advertises every device identity:
+        # two SO_REUSEPORT sockets on 1900 do not both
+        # reliably receive multicast M-SEARCH, which
+        # made the transcode server vanish after a
+        # restart while the standard server answered.
+        self.devices = [{
+            'uuid': self.uuid, 'name': name,
+            'location_path': location_path,
+            'visible': visible, 'state': None}]
+
+    def add_device(self, name, uuid, location_path,
+                   visible=None):
+        self.devices.append({
+            'uuid': uuid, 'name': name,
+            'location_path': location_path,
+            'visible': visible, 'state': None})
+
+    @staticmethod
+    def _device_visible(device):
+        return True if device['visible'] is None else bool(
+            device['visible']())
+
+    def _device_location(self, device):
+        return (f'http://{self.advertise_ip}:{self.port}'
+                f"{device['location_path']}")
+
+    @staticmethod
+    def _device_targets(device):
+        return ['upnp:rootdevice',
+                f"uuid:{device['uuid']}", MS_TYPE]
+
+    @staticmethod
+    def _device_usn(device, target):
+        if target == f"uuid:{device['uuid']}":
+            return target
+        return f"uuid:{device['uuid']}::{target}"
 
     def usn(self, target):
-        if target == f'uuid:{PROXY_UUID}':
+        if target == f'uuid:{self.uuid}':
             return target
-        return f'uuid:{PROXY_UUID}::{target}'
+        return f'uuid:{self.uuid}::{target}'
 
-    def notify(self, nts):
-        for target in self.targets:
-            msg = ('NOTIFY * HTTP/1.1\r\n'
-                   'HOST: 239.255.255.250:1900\r\n'
-                   f'NT: {target}\r\n'
-                   f'NTS: {nts}\r\n'
-                   f'USN: {self.usn(target)}\r\n'
-                   f'LOCATION: {self.location}\r\n'
-                   f'CACHE-CONTROL: max-age={SSDP_MAX_AGE}\r\n'
-                   f'DATE: {email.utils.formatdate(usegmt=True)}\r\n'
-                   f'SERVER: {SERVER_ID}\r\n\r\n').encode('utf-8')
-            try:
-                self.sock.sendto(msg, ('239.255.255.250', 1900))
-            except OSError:
-                pass
+    def is_visible(self):
+        return True if self.visible is None else bool(
+            self.visible())
+
+    def refresh_visibility(self):
+        if self.sock is None:
+            return
+        for device in self.devices:
+            visible = self._device_visible(device)
+            if visible == device['state']:
+                if visible:
+                    self.notify('ssdp:alive', device)
+            else:
+                device['state'] = visible
+                self.notify('ssdp:alive' if visible
+                            else 'ssdp:byebye', device)
+        self.last_notify = time.time()
+
+    def notify(self, nts, device=None):
+        devices = [device] if device else [
+            d for d in self.devices
+            if self._device_visible(d)]
+        for dev in devices:
+            for target in self._device_targets(dev):
+                msg = ('NOTIFY * HTTP/1.1\r\n'
+                       'HOST: 239.255.255.250:1900\r\n'
+                       f'NT: {target}\r\n'
+                       f'NTS: {nts}\r\n'
+                       f'USN: {self._device_usn(dev, target)}\r\n'
+                       f'LOCATION: {self._device_location(dev)}\r\n'
+                       f'CACHE-CONTROL: max-age={SSDP_MAX_AGE}\r\n'
+                       f'DATE: {email.utils.formatdate(usegmt=True)}\r\n'
+                       f'SERVER: {SERVER_ID}\r\n\r\n').encode('utf-8')
+                try:
+                    self.sock.sendto(
+                        msg, ('239.255.255.250', 1900))
+                except OSError:
+                    pass
         if nts == 'ssdp:alive':
             self.last_notify = time.time()
 
     def maybe_notify(self, now=None):
         now = time.time() if now is None else now
+        changed = False
+        for device in self.devices:
+            visible = self._device_visible(device)
+            if visible != device['state']:
+                device['state'] = visible
+                self.notify('ssdp:alive' if visible
+                            else 'ssdp:byebye', device)
+                changed = True
+        if changed:
+            self.last_notify = now
+            return True
         if now - self.last_notify < SSDP_ALIVE_INTERVAL:
             return False
         self.notify('ssdp:alive')
-        # notify() stamps the real send time; keep the caller's
-        # clock in tests and other deterministic callers.
         self.last_notify = now
         log('SSDP alive sent')
         return True
@@ -6214,7 +6664,10 @@ class SsdpResponder(threading.Thread):
         self.sock.settimeout(1)
         log(f'SSDP advertising {self.name!r} at {self.location} '
             f'(bind {self.bind_ip or "0.0.0.0"}:1900)')
-        self.notify('ssdp:alive')
+        for device in self.devices:
+            device['state'] = self._device_visible(device)
+            self.notify('ssdp:alive' if device['state']
+                        else 'ssdp:byebye', device)
         while True:
             # Check on every pass, not only after a receive timeout:
             # steady SSDP traffic from other devices must not starve
@@ -6231,21 +6684,24 @@ class SsdpResponder(threading.Thread):
                 continue
             match = re.search(r'(?im)^ST:\s*(\S+)', text)
             st = match.group(1) if match else ''
-            for target in self.targets:
-                if st not in ('ssdp:all', target):
+            for device in self.devices:
+                if not self._device_visible(device):
                     continue
-                msg = ('HTTP/1.1 200 OK\r\n'
-                       f'CACHE-CONTROL: max-age={SSDP_MAX_AGE}\r\n'
-                       f'DATE: {email.utils.formatdate(usegmt=True)}\r\n'
-                       'EXT:\r\n'
-                       f'LOCATION: {self.location}\r\n'
-                       f'SERVER: {SERVER_ID}\r\n'
-                       f'ST: {target}\r\n'
-                       f'USN: {self.usn(target)}\r\n\r\n').encode('utf-8')
-                try:
-                    self.sock.sendto(msg, addr)
-                except OSError:
-                    pass
+                for target in self._device_targets(device):
+                    if st not in ('ssdp:all', target):
+                        continue
+                    msg = ('HTTP/1.1 200 OK\r\n'
+                           f'CACHE-CONTROL: max-age={SSDP_MAX_AGE}\r\n'
+                           f'DATE: {email.utils.formatdate(usegmt=True)}\r\n'
+                           'EXT:\r\n'
+                           f'LOCATION: {self._device_location(device)}\r\n'
+                           f'SERVER: {SERVER_ID}\r\n'
+                           f'ST: {target}\r\n'
+                           f'USN: {self._device_usn(device, target)}\r\n\r\n').encode('utf-8')
+                    try:
+                        self.sock.sendto(msg, addr)
+                    except OSError:
+                        pass
 
 
 def ipv6_interface_index(address):
@@ -6282,6 +6738,42 @@ class SsdpResponder6(threading.Thread):
         self.targets = ['upnp:rootdevice', f'uuid:{PROXY_UUID}', MS_TYPE]
         self.sock = None
         self.last_notify = 0.0
+        # One socket advertises every device identity:
+        # two SO_REUSEPORT sockets on 1900 do not both
+        # reliably receive multicast M-SEARCH, which
+        # made the transcode server vanish after a
+        # restart while the standard server answered.
+        self.devices = [{
+            'uuid': self.uuid, 'name': name,
+            'location_path': location_path,
+            'visible': visible, 'state': None}]
+
+    def add_device(self, name, uuid, location_path,
+                   visible=None):
+        self.devices.append({
+            'uuid': uuid, 'name': name,
+            'location_path': location_path,
+            'visible': visible, 'state': None})
+
+    @staticmethod
+    def _device_visible(device):
+        return True if device['visible'] is None else bool(
+            device['visible']())
+
+    def _device_location(self, device):
+        return (f'http://{self.advertise_ip}:{self.port}'
+                f"{device['location_path']}")
+
+    @staticmethod
+    def _device_targets(device):
+        return ['upnp:rootdevice',
+                f"uuid:{device['uuid']}", MS_TYPE]
+
+    @staticmethod
+    def _device_usn(device, target):
+        if target == f"uuid:{device['uuid']}":
+            return target
+        return f"uuid:{device['uuid']}::{target}"
 
     def usn(self, target):
         if target == f'uuid:{PROXY_UUID}':
@@ -6721,6 +7213,28 @@ input[type=number]{width:100%;box-sizing:border-box}
 </select></label>
 <span class="note">デフォルト：[2.8MHz/1bit]形式</span> <span class="item-btns" data-item="dsf_label_format"></span></p>
 
+<h2>トランスコード</h2>
+<p class="note">有効にすると、サーバー名に（AAC）または（MP3）を付けたトランスコード専用サーバーが別に表示されます。そのサーバーからは、ロスレス音源（FLAC・WAV・AIFF・DSF等）だけが変換されて転送され、MP3・AAC等はそのまま転送されます。変換にはffmpegが必要です。変換しながらの配信では、クライアント側のシークが効かない場合があります。変更は即時反映されますが、クライアントの一覧への反映には再検索が必要な場合があります。</p>
+<p><label>トランスコード <select id="transcodeEnabled" onchange="saveTranscode()">
+<option value="off">無効</option>
+<option value="on">有効</option>
+</select></label>
+<label>形式 <select id="transcodeFormat" onchange="saveTranscode()">
+<option value="aac">AAC</option>
+<option value="mp3">MP3</option>
+</select></label>
+<label>ビットレート <select id="transcodeBitrate" onchange="saveTranscode()">
+<option value="128">128kbps</option>
+<option value="192">192kbps</option>
+<option value="256">256kbps</option>
+<option value="320">320kbps</option>
+</select></label>
+<label>標準サーバー <select id="transcodeHideStandard" onchange="saveTranscode()">
+<option value="show">表示</option>
+<option value="hide">非表示</option>
+</select></label>
+<span class="note">デフォルト：無効、AAC、256kbps、標準サーバー表示</span></p>
+
 <h2>プロキシ再起動</h2>
 <p class="note">設定を保存してからプロキシ自身を再起動します。再起動中は数秒間、閲覧と再生が止まります。</p>
 <p><button onclick="restartProxy()">プロキシを再起動</button></p>
@@ -6892,6 +7406,7 @@ const I18N_EN={
  "全て追加しています…": "Adding all…",
  "再生回数": "Play Count",
  "再読み込み": "Reload",
+ "スマートプレイリスト選択": "Smart Playlist Selection",
  "未分類へのコピーはできません": "Cannot copy into Unclassified",
  "保存": "Save",
  "保存済み": "Saved",
@@ -7272,12 +7787,12 @@ function renderKodiRestartHistory(history){
     :'直近のKodi再起動時間: 履歴はまだありません';
 }
 async function load(){
-  let c;try{c=await fetchJson('/settings/api/config');}catch(e){msg('設定の読み込みに失敗しました: '+e);return;}
+  let c;try{c=await fetchJson('/settings/api/config');}catch(e){msg('設定の読み込みに失敗しました。再試行します: '+e);setTimeout(load,3000);return;}
   if(c.ui_language&&(c.ui_language==='en'||c.ui_language==='ja'))uiLanguage=c.ui_language;
   applyI18n();
   $('name').value=c.name||'';$('name').placeholder=c.default_name;
   entries=c.entries||[];pinned=c.pinned_entries||[];$('pinnedPages').value=c.pinned_pages??20;$('autoMax').value=c.auto_max??32;$('autoPages').value=c.auto_pages??20;renderEntries();renderPinned();
-  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';$('searchEnabled').value=c.search_enabled===false?'off':'on';$('sampleRateTitleEnabled').value=c.sample_rate_title_enabled===false?'off':'on';$('dsfLabelFormat').value=c.dsf_label_format||'mhz';hierarchyFolders=c.hierarchy_folders||[];hierarchyPlaylists=c.playlists||[];renderHierarchyFolders();itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
+  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';$('searchEnabled').value=c.search_enabled===false?'off':'on';$('sampleRateTitleEnabled').value=c.sample_rate_title_enabled===false?'off':'on';$('dsfLabelFormat').value=c.dsf_label_format||'mhz';const tc=c.transcode||{};$('transcodeEnabled').value=tc.enabled?'on':'off';$('transcodeFormat').value=tc.format||'aac';$('transcodeBitrate').value=String(tc.bitrate||256);$('transcodeHideStandard').value=tc.hide_standard?'hide':'show';hierarchyFolders=c.hierarchy_folders||[];hierarchyPlaylists=c.playlists||[];renderHierarchyFolders();itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
   const ip=$('iconPreview');
   ip.style.display=c.icon?'block':'none';
   $('iconDropText').style.display=c.icon?'none':'';
@@ -7536,7 +8051,16 @@ async function saveDsfLabelFormat(){
     body:JSON.stringify({format})});
   msg(r.ok?'DSF表示形式を保存しました（即時反映）':'保存に失敗しました');
 }
-const HIERARCHY_FIELDS=[['origdecade','オリジナル年代'],['decade','年代'],['origyear','オリジナル年'],['year','年'],['artist','アーティスト'],['albumartist','アルバムアーティスト'],['genre','ジャンル'],['composer','作曲者'],['conductor','指揮者'],['album','アルバム']];
+async function saveTranscode(){
+  const r=await fetch('/settings/api/transcode',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({enabled:$('transcodeEnabled').value==='on',
+      format:$('transcodeFormat').value,
+      bitrate:parseInt($('transcodeBitrate').value,10),
+      hide_standard:$('transcodeHideStandard').value==='hide'})});
+  msg(r.ok?'トランスコード設定を保存しました（即時反映）':'保存に失敗しました');
+}
+const HIERARCHY_FIELDS=[['origdecade','オリジナル年代'],['decade','年代'],['origyear','オリジナル年'],['year','年'],['artist','アーティスト'],['albumartist','アルバムアーティスト'],['genre','ジャンル'],['composer','作曲者'],['conductor','指揮者'],['smartplaylist','スマートプレイリスト選択'],['album','アルバム']];
 let hierarchyFolders=[],hierarchyPlaylists=[];
 function hierarchyDisplayName(f){if(f.name)return f.name;if(f.display_name)return f.display_name;return uiLanguage==='en'?(f.id==='main'?'By Decade':'Hierarchy Folder'):(f.id==='main'?'年代別':'階層フォルダ');}
 function renderHierarchyFolders(){
@@ -7566,31 +8090,6 @@ function renderHierarchyFolders(){
     en.onchange=()=>{f.enabled=en.value==='on';};
     p1.appendChild(en);
     card.appendChild(p1);
-    const pp=document.createElement('p');
-    pp.appendChild(document.createTextNode('絞り込みスマートプレイリスト '));
-    const pl=document.createElement('select');
-    const none=document.createElement('option');
-    none.value='';none.textContent='（なし：全件）';
-    if(!f.playlist_path)none.selected=true;
-    pl.appendChild(none);
-    let listed=false;
-    hierarchyPlaylists.forEach(item=>{
-      const o=document.createElement('option');
-      o.value=item.path;o.textContent=item.name;
-      if(item.path===f.playlist_path){o.selected=true;listed=true;}
-      pl.appendChild(o);});
-    if(f.playlist_path&&!listed){
-      const o=document.createElement('option');
-      o.value=f.playlist_path;
-      o.textContent=f.playlist_path+'（見つかりません：空表示）';
-      o.selected=true;pl.appendChild(o);}
-    pl.onchange=()=>{f.playlist_path=pl.value;};
-    pp.appendChild(pl);
-    const note=document.createElement('span');
-    note.className='note';
-    note.textContent=' 選択すると、そのプレイリストに含まれるアルバムだけを対象に階層表示します（曲単位の場合はその曲のアルバム全体）。ランダム・上限のあるプレイリストは開くたびに中身が変わる場合があります。保存で反映します。';
-    pp.appendChild(note);
-    card.appendChild(pp);
     f.levels=f.levels||['decade','albumartist','album'];
     f.levels.forEach((field,i)=>{
       const d=document.createElement('div');d.className='entry';
@@ -7598,7 +8097,9 @@ function renderHierarchyFolders(){
       const sel=document.createElement('select');
       HIERARCHY_FIELDS.forEach(([v,label])=>{
         const o=document.createElement('option');o.value=v;o.textContent=label;
+        if(v==='smartplaylist'){o.style.color='orange';o.style.fontWeight='bold';}
         if(v===field)o.selected=true;sel.appendChild(o);});
+      if(field==='smartplaylist'){sel.style.color='orange';sel.style.fontWeight='bold';}
       sel.onchange=()=>{f.levels[i]=sel.value;renderHierarchyFolders();};
       d.appendChild(sel);
       [['↑',()=>{if(i>0){[f.levels[i-1],f.levels[i]]=[f.levels[i],f.levels[i-1]];renderHierarchyFolders();}}],
@@ -7617,6 +8118,38 @@ function renderHierarchyFolders(){
       f.levels.push(next);renderHierarchyFolders();};
     p2.appendChild(add);
     card.appendChild(p2);
+    if(f.levels.includes('smartplaylist')){
+      const sp=document.createElement('p');
+      sp.textContent='スマートプレイリスト選択の段にするプレイリストを1つ選んでください（選んだプレイリストがその段になり、中身に対して次の段へ進みます）';
+      card.appendChild(sp);
+      const dp=document.createElement('p');
+      dp.appendChild(document.createTextNode('クライアントでの表示 '));
+      const dsel=document.createElement('select');
+      [['direct','直接フィルタリング結果を表示'],['show','スマートプレイリストを表示']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;if((f.smartplaylist_display||'direct')===v)o.selected=true;dsel.appendChild(o);});
+      dsel.onchange=()=>{f.smartplaylist_display=dsel.value;};
+      dp.appendChild(dsel);card.appendChild(dp);
+      const grid=document.createElement('div');
+      grid.style.display='flex';grid.style.flexWrap='wrap';grid.style.gap='8px';
+      const chosen=f.smartplaylist_path||'';
+      hierarchyPlaylists.forEach(item=>{
+        const label=document.createElement('label');
+        label.style.display='flex';label.style.flexDirection='column';
+        label.style.alignItems='center';label.style.width='96px';
+        label.style.textAlign='center';label.style.fontSize='12px';
+        label.style.padding='4px';label.style.borderRadius='8px';
+        label.style.border='3px solid '+(chosen===item.path?'orange':'transparent');
+        if(item.has_tbn){const im=document.createElement('img');
+          im.src='/settings/api/playlists/tbn?path='+encodeURIComponent(item.path);
+          im.style.width='72px';im.style.height='72px';im.style.objectFit='cover';
+          label.appendChild(im);}
+        const cb=document.createElement('input');cb.type='radio';
+        cb.name='smartplaylist-'+f.id;
+        cb.checked=chosen===item.path;
+        cb.onchange=()=>{f.smartplaylist_path=item.path;renderHierarchyFolders();};
+        label.appendChild(cb);
+        label.appendChild(document.createTextNode(item.name));
+        grid.appendChild(label);});
+      card.appendChild(grid);}
     [['dateadded_fallback','年代・年の最終候補にライブラリ追加日を使う（使ったフォルダには「（追加日）」と表示）'],
      ['path_fallback','年代・年の最終候補にパス中の年を使う（フォルダ名の[YYYY-MM-DD]形式を優先。誤判定があり得ます。使ったフォルダには「（パス）」と表示。変更で即時保存）']]
     .forEach(([key,label])=>{
@@ -8833,6 +9366,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(device_description(
                 self.proxy.server_name(), self.proxy.icon_info(),
                 self.proxy.eventing))
+        elif path == '/transcode/description.xml':
+            self.send_body(device_description(
+                self.proxy.transcode_server_name(),
+                self.proxy.icon_info(), self.proxy.eventing,
+                uuid=TRANSCODE_UUIDS[
+                    self.proxy.transcode_settings()
+                    ['format']],
+                prefix='/transcode'))
         elif path in ('/icon.png', '/icon.jpg'):
             info = self.proxy.icon_info()
             icon_path = self.proxy.icon_path()
@@ -8871,6 +9412,7 @@ class Handler(BaseHTTPRequestHandler):
                 'sample_rate_title_enabled':
                     self.proxy.sample_rate_title_enabled(),
                 'dsf_label_format': self.proxy.dsf_label_format(),
+                'transcode': self.proxy.transcode_settings(),
                 'ui_language': self.proxy.ui_language(),
                 'hierarchy_enabled':
                     self.proxy.hierarchy_enabled(),
@@ -9059,9 +9601,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.proxy.picker_containers(object_id, start))
             except Exception as exc:
                 self.send_json({'error': str(exc)}, status=502)
-        elif path == '/ContentDirectory/description.xml':
+        elif path in ('/ContentDirectory/description.xml',
+                      '/transcode/ContentDirectory/description.xml'):
             self.send_body(cd_scpd())
-        elif path == '/ConnectionManager/description.xml':
+        elif path in ('/ConnectionManager/description.xml',
+                      '/transcode/ConnectionManager/description.xml'):
             self.send_body(cm_scpd())
         elif path == '/stats':
             extra = (f'url_map={len(self.proxy.url_map)} '
@@ -9088,6 +9632,15 @@ class Handler(BaseHTTPRequestHandler):
                     'Cache-Control': 'private, max-age=3600'})
             else:
                 self.send_body(b'', 'text/plain', status=404)
+        elif path.startswith('/transcode-media/'):
+            rest = path[len('/transcode-media'):]
+            match = MEDIA_MD5_RE.match(rest)
+            if match:
+                self.proxy.serve_transcode_media(
+                    self, match.group(1), rest)
+            else:
+                self.send_body(b'not found\n', 'text/plain',
+                               status=404)
         elif self.proxy.args.rewrite_media_urls and \
                 MEDIA_MD5_RE.match(path):
             self.proxy.serve_media(self, MEDIA_MD5_RE.match(path).group(1))
@@ -9147,6 +9700,11 @@ class Handler(BaseHTTPRequestHandler):
                               'gzip-didl'):
                     result = self.proxy.save_gzip_didl_mode(
                         json.loads(body or b'{}').get('mode'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/transcode':
+                    result = self.proxy.save_transcode_settings(
+                        json.loads(body or b'{}'))
                     self.send_json({'ok': True, **result})
                     return
                 elif path == '/settings/api/language':
@@ -9299,6 +9857,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({'error': str(exc)}, status=400)
             return
         soap_action = self.headers.get('SOAPAction', '""')
+        transcode_mode = path.startswith('/transcode/')
+        if transcode_mode:
+            path = path[len('/transcode'):]
+            log(f'transcode control {path}')
         try:
             action, args = parse_soap_action(body)
         except ET.ParseError:
@@ -9308,13 +9870,17 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.proxy.handle_browse(
                     args, host=self.headers.get('Host'))
                 body = self.proxy.rewrite_media_urls(
-                    body, self.headers.get('Host'))
+                    body, self.headers.get('Host'),
+                    transcode=transcode_mode)
                 self.send_body(body)
             elif (path == '/ContentDirectory/control'
                   and action == 'Search'
                   and self.proxy.search_enabled()):
-                self.send_body(self.proxy.handle_search(
-                    args, host=self.headers.get('Host')))
+                self.send_body(self.proxy.rewrite_media_urls(
+                    self.proxy.handle_search(
+                        args, host=self.headers.get('Host')),
+                    self.headers.get('Host'),
+                    transcode=transcode_mode))
             elif (path == '/ContentDirectory/control'
                   and action == 'GetSearchCapabilities'):
                 caps = (self.proxy.SEARCH_CAPS
@@ -9588,10 +10154,24 @@ def main():
     log(f'settings page: http://{advertise_ip}:{args.port}/settings')
     log(f'cache TTL {args.cache_ttl}s, splits {args.splits}; Ctrl+C to stop')
     if not args.no_ssdp:
-        proxy.ssdp = SsdpResponder(advertise_ip, args.port,
-                                   proxy.server_name(),
-                                   bind_ip=args.ssdp_bind_ip)
+        proxy.ssdp = SsdpResponder(
+            advertise_ip, args.port, proxy.server_name(),
+            bind_ip=args.ssdp_bind_ip,
+            visible=lambda: not (
+                proxy.transcode_settings()['enabled']
+                and proxy.transcode_settings()
+                ['hide_standard']))
         proxy.ssdp.start()
+        for _fmt in ('aac', 'mp3'):
+            proxy.ssdp.add_device(
+                f'{proxy.server_name()} ({_fmt.upper()})',
+                TRANSCODE_UUIDS[_fmt],
+                '/transcode/description.xml',
+                visible=lambda fmt=_fmt: (
+                    proxy.transcode_settings()['enabled']
+                    and proxy.transcode_settings()
+                    ['format'] == fmt))
+        proxy.ssdp_transcode = proxy.ssdp
     if advertise_ip.startswith('127.'):
         log('advertised address is loopback; will retry '
             'until a LAN address is available')
