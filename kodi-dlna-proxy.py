@@ -84,7 +84,7 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.29.27'
+VERSION = '0.29.31'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
 # v0.24.2: per-folder switch for path-judged
 # years: split into '(path)' folders (default,
@@ -980,7 +980,7 @@ class Proxy:
                        'transcode_formats_enabled': None,
                        'transcode_bitrates': {},
                        'dsd_to_pcm': False,
-                       'dsd_format': 'aac',
+                       'dsd_format': 'aac', 'dsd_bitrate': 256, 'dsd_experimental': '',
                        'ui_language': 'ja',
                        'hierarchy_enabled': True,
                        'hierarchy_levels': ['decade',
@@ -2339,6 +2339,10 @@ class Proxy:
                 'transcode_hide_standard')),
             'dsd_to_pcm': bool(self.config.get(
                 'dsd_to_pcm')),
+            'dsd_experimental': self.config.get(
+                'dsd_experimental', ''),
+            'dsd_bitrate': self.config.get(
+                'dsd_bitrate', 256),
             'dsd_format': (self.config.get('dsd_format')
                            if self.config.get('dsd_format')
                            in ('flac', 'wav', 'aac', 'mp3', 'dop')
@@ -2387,6 +2391,15 @@ class Proxy:
             if (data or {}).get('dsd_format') in (
                     'flac', 'wav', 'aac', 'mp3', 'dop'):
                 self.config['dsd_format'] = data['dsd_format']
+            if (data or {}).get('dsd_bitrate') in (
+                    128, 192, 256, 320):
+                self.config['dsd_bitrate'] = \
+                    data['dsd_bitrate']
+            if (data or {}).get(
+                    'dsd_experimental') in (
+                    '', 'flac', 'wav', 'dop'):
+                self.config['dsd_experimental'] = \
+                    data['dsd_experimental']
             names = (data or {}).get('names')
             if isinstance(names, dict):
                 self.config['transcode_names'] = {
@@ -5490,7 +5503,7 @@ class Proxy:
         if transcode:
             settings = self.transcode_settings()
             transcode_dsd = transcode == 'dsdpcm'
-            fmt = (settings['dsd_format'] if transcode_dsd
+            fmt = ((settings.get('dsd_experimental') or settings['dsd_format']) if transcode_dsd
                    else transcode if transcode
                    in TRANSCODE_UUIDS
                    else settings['format'])
@@ -5872,6 +5885,10 @@ class Proxy:
         settings = self.transcode_settings()
         fmt = fmt if fmt in TRANSCODE_UUIDS else \
             settings['format']
+        if upstream_path.lower().endswith(
+                ('.dsf', '.dff')):
+            settings.setdefault('bitrates', {})[fmt] = \
+                settings.get('dsd_bitrate', 256)
         log(f'transcode {md5[:8]} start format={fmt} '
             f"bitrate={settings['bitrates'].get(fmt, settings['bitrate'])}k")
         cache_path = None
@@ -7732,8 +7749,13 @@ input[type=number]{width:100%;box-sizing:border-box}
 
 
 <p><label><input type="checkbox" id="dsdToPcm" onchange="saveTranscode()"> DSF変換（標準サーバー）</label>
-<select id="dsdFormat" onchange="saveTranscode()"><option value="aac">AAC</option><option value="mp3">MP3</option></select></p>
-<p class="note">有効にすると、標準サーバーからDSF音源だけが選択した形式に変換されて転送されます。DSD／DoP非対応の端末で再生する場合に使います。Bitstream DSD (DoP) では、DSFヘッダーから長さを取得して付与します。他の音源はそのまま転送されます。</p>
+<select id="dsdFormat" onchange="saveTranscode()"><option value="aac">AAC</option><option value="mp3">MP3</option></select>
+<select id="dsdBitrate" onchange="saveTranscode()"><option value="128">128kbps</option><option value="192">192kbps</option><option value="256">256kbps</option><option value="320">320kbps</option></select></p>
+<p class="note">有効にすると、標準サーバーからDSF音源だけが選択した形式に変換されて転送されます。DSD／DoP非対応の端末で再生する場合に使います。他の音源はそのまま転送されます。</p>
+<div style="border:1px solid #a33;padding:8px;margin:8px 0">
+<p><label>実験機能（DSF変換） <select id="dsdExperimental" onchange="$('dsdFormat').disabled=!!this.value;$('dsdBitrate').disabled=!!this.value;$('dsdFormat').style.textDecoration=this.value?'line-through':'';$('dsdBitrate').style.textDecoration=this.value?'line-through':'';saveTranscode()"><option value="">無効</option><option value="flac">FLAC</option><option value="wav">WAV</option><option value="dop">Bitstream DSD (DoP)</option></select></label></p>
+<p class="note">注意：Pi 3では機能せず、過負荷やOSクラッシュが発生したため、通常は無効にしてください。Pi 4以上の環境で検証する場合のみ有効にしてください。有効にすると、上のDSF変換形式より優先されます。</p>
+</div>
 <p class="note">サーバー名とアイコンは形式ごとに変更できます。空欄の場合は標準サーバーの名前・アイコンに形式名を付けたものになります。</p>
 </div>
 
@@ -8339,7 +8361,7 @@ async function load(){
   $('name').value=c.name||'';$('name').placeholder=c.default_name;
   entries=c.entries||[];pinned=c.pinned_entries||[];$('pinnedPages').value=c.pinned_pages??20;$('autoMax').value=c.auto_max??32;$('autoPages').value=c.auto_pages??20;renderEntries();renderPinned();
   $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';$('searchEnabled').value=c.search_enabled===false?'off':'on';$('sampleRateTitleEnabled').value=c.sample_rate_title_enabled===false?'off':'on';$('dsfLabelFormat').value=c.dsf_label_format||'mhz';const tc=c.transcode||{};['aac','mp3'].forEach(f=>{$('transcodeOn-'+f).checked=(tc.enabled_formats||[]).includes(f);});
-['aac','mp3'].forEach(f=>{$('transcodeBitrate-'+f).value=String((tc.bitrates||{})[f]||tc.bitrate||256);});$('transcodeHideStandard').value=tc.hide_standard?'hide':'show';$('dsdToPcm').checked=!!tc.dsd_to_pcm;$('dsdFormat').value=tc.dsd_format||'aac';['aac','mp3'].forEach(f=>{const e=$('transcodeName-'+f);if(e)e.value=(tc.names||{})[f]||'';});hierarchyFolders=c.hierarchy_folders||[];hierarchyPlaylists=c.playlists||[];renderHierarchyFolders();itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
+['aac','mp3'].forEach(f=>{$('transcodeBitrate-'+f).value=String((tc.bitrates||{})[f]||tc.bitrate||256);});$('transcodeHideStandard').value=tc.hide_standard?'hide':'show';$('dsdToPcm').checked=!!tc.dsd_to_pcm;$('dsdFormat').value=tc.dsd_format||'aac';$('dsdBitrate').value=String(tc.dsd_bitrate||256);$('dsdExperimental').value=tc.dsd_experimental||'';$('dsdFormat').disabled=!!tc.dsd_experimental;$('dsdBitrate').disabled=!!tc.dsd_experimental;$('dsdFormat').style.textDecoration=tc.dsd_experimental?'line-through':'';$('dsdBitrate').style.textDecoration=tc.dsd_experimental?'line-through':'';['aac','mp3'].forEach(f=>{const e=$('transcodeName-'+f);if(e)e.value=(tc.names||{})[f]||'';});hierarchyFolders=c.hierarchy_folders||[];hierarchyPlaylists=c.playlists||[];renderHierarchyFolders();itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
   const ip=$('iconPreview');
   ip.style.display=c.icon?'block':'none';
   $('iconDropText').style.display=c.icon?'none':'';
@@ -8606,7 +8628,7 @@ async function saveTranscode(){
       bitrates:{aac:parseInt($('transcodeBitrate-aac').value,10),mp3:parseInt($('transcodeBitrate-mp3').value,10)},
       hide_standard:$('transcodeHideStandard').value==='hide',
       dsd_to_pcm:$('dsdToPcm').checked,
-      dsd_format:$('dsdFormat').value,
+      dsd_format:$('dsdFormat').value,dsd_bitrate:Number($('dsdBitrate').value),dsd_experimental:$('dsdExperimental').value,
       names:Object.fromEntries(['aac','mp3'].map(f=>[f,$('transcodeName-'+f).value]))})});
   msg(r.ok?'トランスコード設定を保存しました（即時反映）':'保存に失敗しました');
 }
