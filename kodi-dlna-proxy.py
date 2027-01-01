@@ -79,12 +79,12 @@ TRANSCODE_UUIDS = {
         uuid.NAMESPACE_DNS,
         f'kodi-dlna-proxy-transcode-{fmt}@'
         f'{socket.gethostname()}'))
-    for fmt in ('aac', 'mp3')}
+    for fmt in ('aac', 'mp3', 'dsd')}
 CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.28.0'
+VERSION = '0.29.27'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
 # v0.24.2: per-folder switch for path-judged
 # years: split into '(path)' folders (default,
@@ -975,6 +975,12 @@ class Proxy:
                        'transcode_format': 'aac',
                        'transcode_bitrate': 256,
                        'transcode_hide_standard': False,
+                       'transcode_names': {},
+                       'transcode_icons': {},
+                       'transcode_formats_enabled': None,
+                       'transcode_bitrates': {},
+                       'dsd_to_pcm': False,
+                       'dsd_format': 'aac',
                        'ui_language': 'ja',
                        'hierarchy_enabled': True,
                        'hierarchy_levels': ['decade',
@@ -2302,24 +2308,50 @@ class Proxy:
 
     def transcode_settings(self):
         fmt = str(self.config.get('transcode_format') or 'aac')
-        if fmt not in ('aac', 'mp3'):
+        if fmt not in ('aac', 'mp3', 'flac', 'wav',
+                       'dop', 'dsd'):
             fmt = 'aac'
         try:
             bitrate = int(self.config.get(
                 'transcode_bitrate') or 256)
         except (TypeError, ValueError):
             bitrate = 256
+        enabled_formats = self.config.get(
+            'transcode_formats_enabled')
+        if not isinstance(enabled_formats, list):
+            enabled_formats = (
+                [fmt] if self.config.get(
+                    'transcode_enabled') else [])
+        enabled_formats = [
+            f for f in enabled_formats
+            if f in ('aac', 'mp3')]
         return {
-            'enabled': bool(self.config.get(
-                'transcode_enabled')),
+            'enabled': bool(enabled_formats),
+            'enabled_formats': enabled_formats,
             'format': fmt,
             'bitrate': min(320, max(64, bitrate)),
+            'bitrates': {
+                f: int((self.config.get(
+                    'transcode_bitrates') or {}).get(
+                        f) or bitrate)
+                for f in ('aac', 'mp3')},
             'hide_standard': bool(self.config.get(
-                'transcode_hide_standard'))}
+                'transcode_hide_standard')),
+            'dsd_to_pcm': bool(self.config.get(
+                'dsd_to_pcm')),
+            'dsd_format': (self.config.get('dsd_format')
+                           if self.config.get('dsd_format')
+                           in ('flac', 'wav', 'aac', 'mp3', 'dop')
+                           else 'aac'),
+            'names': dict(self.config.get(
+                'transcode_names') or {}),
+            'icons': dict(self.config.get(
+                'transcode_icons') or {})}
 
     def save_transcode_settings(self, data):
         fmt = str((data or {}).get('format') or 'aac')
-        if fmt not in ('aac', 'mp3'):
+        if fmt not in ('aac', 'mp3', 'flac', 'wav',
+                       'dop', 'dsd'):
             raise ValueError('unsupported transcode format')
         try:
             bitrate = int((data or {}).get('bitrate') or 256)
@@ -2328,12 +2360,40 @@ class Proxy:
         if bitrate not in (128, 192, 256, 320):
             raise ValueError('invalid bitrate')
         with self.config_lock:
-            self.config['transcode_enabled'] = bool(
-                (data or {}).get('enabled'))
+            formats = (data or {}).get('enabled_formats')
+            if isinstance(formats, list):
+                formats = [f for f in formats
+                           if f in TRANSCODE_UUIDS]
+            elif (data or {}).get('enabled'):
+                formats = [fmt]
+            else:
+                formats = []
+            self.config['transcode_formats_enabled'] = formats
+            self.config['transcode_enabled'] = bool(formats)
             self.config['transcode_format'] = fmt
             self.config['transcode_bitrate'] = bitrate
+            bitrates = (data or {}).get('bitrates')
+            if isinstance(bitrates, dict):
+                self.config['transcode_bitrates'] = {
+                    f: int(bitrates[f])
+                    for f in ('aac', 'mp3')
+                    if int(bitrates.get(f) or 0)
+                    in (128, 192, 256, 320)}
             self.config['transcode_hide_standard'] = bool(
                 (data or {}).get('hide_standard'))
+            if 'dsd_to_pcm' in (data or {}):
+                self.config['dsd_to_pcm'] = bool(
+                    (data or {}).get('dsd_to_pcm'))
+            if (data or {}).get('dsd_format') in (
+                    'flac', 'wav', 'aac', 'mp3', 'dop'):
+                self.config['dsd_format'] = data['dsd_format']
+            names = (data or {}).get('names')
+            if isinstance(names, dict):
+                self.config['transcode_names'] = {
+                    k: str(v).strip()[:64]
+                    for k, v in names.items()
+                    if k in TRANSCODE_UUIDS
+                    and str(v).strip()}
             self._save_config()
         if hasattr(self, '_browse_cache'):
             self._browse_cache.clear()
@@ -2344,9 +2404,61 @@ class Proxy:
         log(f"settings: transcode {self.transcode_settings()}")
         return {'transcode': self.transcode_settings()}
 
-    def transcode_server_name(self):
-        fmt = self.transcode_settings()['format'].upper()
-        return f'{self.server_name()} ({fmt})'
+    def transcode_server_name(self, fmt=None):
+        settings = self.transcode_settings()
+        fmt = fmt or settings['format']
+        custom = (settings.get('names') or {}).get(fmt)
+        if custom:
+            return custom
+        return f'{self.server_name()} ({fmt.upper()})'
+
+    def transcode_icon_path(self, fmt):
+        name = (self.config.get('transcode_icons')
+                or {}).get(fmt)
+        if not name:
+            return None
+        path = os.path.join(
+            os.path.dirname(self.config_path), name)
+        return path if os.path.exists(path) else None
+
+    def transcode_icon_info(self, fmt):
+        path = self.transcode_icon_path(fmt)
+        if not path:
+            return self.icon_info()
+        try:
+            with open(path, 'rb') as fh:
+                head = fh.read(65536)
+        except OSError:
+            return self.icon_info()
+        dims = image_dimensions(head)
+        if not dims:
+            return self.icon_info()
+        mime, width, height, depth = dims
+        ext = 'png' if mime == 'image/png' else 'jpg'
+        return (f'/transcode/icon-{fmt}.{ext}', mime,
+                width, height, depth)
+
+    def set_transcode_icon(self, fmt, data):
+        if fmt not in TRANSCODE_UUIDS:
+            raise ValueError('unsupported format')
+        dims = image_dimensions(data)
+        if not dims:
+            raise ValueError('PNG or JPEG image required')
+        ext = 'png' if dims[0] == 'image/png' else 'jpg'
+        with self.config_lock:
+            os.makedirs(os.path.dirname(self.config_path),
+                        exist_ok=True)
+            name = f'transcode-icon-{fmt}.{ext}'
+            path = os.path.join(
+                os.path.dirname(self.config_path), name)
+            with open(path, 'wb') as fh:
+                fh.write(data)
+            icons = dict(self.config.get(
+                'transcode_icons') or {})
+            icons[fmt] = name
+            self.config['transcode_icons'] = icons
+            self._save_config()
+        return {'ok': True}
 
     def ui_language(self):
         lang = str(self.config.get('ui_language') or 'ja')
@@ -5372,27 +5484,52 @@ class Proxy:
             return body
         if not host or not re.fullmatch(r'[A-Za-z0-9.\-:\[\]]+', host):
             host = f'{self.advertise_ip}:{self.args.port}'
+        if not transcode and self.transcode_settings(
+        )['dsd_to_pcm']:
+            transcode = 'dsdpcm'
         if transcode:
             settings = self.transcode_settings()
-            mime = ('audio/mp4' if settings['format'] == 'aac'
-                    else 'audio/mpeg')
-            exts = '|'.join(self.LOSSLESS_EXTS)
+            transcode_dsd = transcode == 'dsdpcm'
+            fmt = (settings['dsd_format'] if transcode_dsd
+                   else transcode if transcode
+                   in TRANSCODE_UUIDS
+                   else settings['format'])
+            settings = dict(settings, format=fmt)
+            mime = {'aac': 'audio/mp4', 'mp3': 'audio/mpeg',
+                    'flac': 'audio/x-flac', 'wav': 'audio/wav',
+                    'dop': 'audio/wav',
+                    'dsd': 'audio/x-dsf',
+                    'dsdpcm': 'audio/x-flac'}[fmt]
+            exts = ('dsf|dff' if transcode_dsd
+                    else '|'.join(self.LOSSLESS_EXTS))
             # Browse bodies carry DIDL escaped inside the
             # SOAP Result: &lt;res protocolInfo=&quot;...&quot;&gt;
+            # Capture any extension and check it in _sub:
+            # putting the extension list in the pattern
+            # caused catastrophic backtracking on large
+            # Browse bodies (proxy unresponsive).
             pattern = re.compile(
                 rb'(&lt;res .*?protocolInfo=&quot;http-get:\*:)'
-                rb'[^":&]+'
+                rb'([^":&]+)'
                 rb'(:.*?&quot;.*?&gt;)'
                 rb'(https?://[^/\s<]+/)'
-                rb'((?:[^/\s<]{1,8}/)?[0-9a-fA-F]{32}/[^<\s]*?\.(?:'
-                + exts.encode() + rb'))(&lt;)',
+                rb'((?:[^/\s<]{1,8}/)?[0-9a-fA-F]{32}/'
+                rb'[^<\s&]*?\.([A-Za-z0-9]+))(&lt;)',
                 re.IGNORECASE)
+            wanted = set(exts.lower().split('|'))
             def _sub(match):
+                if match.group(6).decode().lower() \
+                        not in wanted:
+                    return match.group(0)
+                attrs = re.sub(
+                    rb' size=&quot;[0-9]+&quot;', b'',
+                    match.group(3))
                 return (match.group(1) + mime.encode()
-                        + match.group(2)
+                        + attrs
                         + b'http://' + host.encode()
                         + b'/transcode-media/'
-                        + match.group(4) + match.group(5))
+                        + fmt.encode() + b'/'
+                        + match.group(5) + match.group(7))
             body, tcount = pattern.subn(_sub, body)
             log(f'transcode URLs in Browse: {tcount}')
             if True:
@@ -5414,10 +5551,25 @@ class Proxy:
                             value /= 2
                         if abs(value - 44.1) < 0.2:
                             rate = '44.1kHz'
-                    return (f"[{settings['format'].upper()} "
-                            f"{rate}/"
-                            f"{settings['bitrate']}kbps]"
-                            ).encode()
+                    fmt = settings['format']
+                    if transcode_dsd and fmt == 'dop':
+                        text = '[DoP 176.4kHz/24bit]'
+                    elif transcode_dsd and fmt in (
+                            'flac', 'wav'):
+                        text = (f"[{fmt.upper()} "
+                                f"88.2kHz/24bit]")
+                    elif fmt in ('aac', 'mp3'):
+                        br = settings['bitrates'].get(
+                            fmt, settings['bitrate'])
+                        text = (f"[{fmt.upper()} {rate}/"
+                                f"{br}kbps]")
+                    elif fmt in ('flac', 'wav'):
+                        text = f"[{fmt.upper()} {rate}]"
+                    elif fmt == 'dop':
+                        text = '[DoP 176.4kHz/24bit]'
+                    else:
+                        text = '[DSD64]'
+                    return text.encode()
                 label_re = re.compile(
                     rb'\[(?:[0-9.]+(?:kHz|MHz)(?:/[0-9]+bit)?'
                     rb'|DSD[0-9]+)\]')
@@ -5435,6 +5587,8 @@ class Proxy:
                     rb'&lt;item .*?&lt;/item&gt;', _item,
                     body, flags=re.DOTALL)
                 def _container(match):
+                    if transcode_dsd:
+                        return match.group(0)
                     chunk = match.group(0)
                     m = label_re.search(chunk)
                     if m:
@@ -5487,12 +5641,260 @@ class Proxy:
             pass
         return 0
 
+    @staticmethod
+    def _dsd_transform(stream, fmt):
+        """Float PCM (stereo, 2.8224MHz) -> DSF or DoP.
+
+        Second-order sigma-delta modulator in pure
+        Python.  Far from realtime on a Pi 3; kept as
+        preparation for a faster server.
+        """
+        import struct as _struct
+        if fmt == 'dsd':
+            # DSF header with unknown length (streaming)
+            yield (b'DSD ' + _struct.pack('<Q', 28)
+                   + _struct.pack('<Q', 0)
+                   + _struct.pack('<Q', 0)
+                   + b'fmt ' + _struct.pack('<Q', 52)
+                   + _struct.pack('<I', 1)
+                   + _struct.pack('<I', 0)
+                   + _struct.pack('<I', 2)
+                   + _struct.pack('<I', 2)
+                   + _struct.pack('<I', 2822400)
+                   + _struct.pack('<I', 1)
+                   + _struct.pack('<Q', 0)
+                   + _struct.pack('<I', 4096)
+                   + _struct.pack('<I', 0)
+                   + b'data' + _struct.pack('<Q', 0))
+        else:
+            # WAV header, 176.4kHz 24bit stereo (DoP)
+            yield (b'RIFF' + _struct.pack('<I', 0xffffffff)
+                   + b'WAVEfmt '
+                   + _struct.pack('<IHHIIHH', 16, 1, 2,
+                                  176400, 176400 * 6, 6, 24)
+                   + b'data' + _struct.pack('<I', 0xffffffff))
+        state = [[0.0, 0.0], [0.0, 0.0]]
+        buf = b''
+        out = bytearray()
+        # DSF block buffers per channel
+        blocks = [bytearray(), bytearray()]
+        acc = [[0, 0], [0, 0]]
+        marker_state = [0x05]
+        while True:
+            chunk = stream.read1(65536)
+            if not chunk:
+                break
+            buf += chunk
+            usable = len(buf) - (len(buf) % 8)
+            data, buf = buf[:usable], buf[usable:]
+            samples = _struct.unpack(
+                f'<{len(data) // 4}f', data)
+            for i in range(0, len(samples), 2):
+                bits = []
+                for ch in range(2):
+                    x = samples[i + ch] * 0.5
+                    s1, s2 = state[ch]
+                    s1 += x
+                    s2 += s1
+                    bit = 1 if s2 >= 0 else 0
+                    y = 1.0 if bit else -1.0
+                    s1 -= y
+                    s2 -= y
+                    state[ch] = [s1, s2]
+                    bits.append(bit)
+                if fmt == 'dsd':
+                    for ch in range(2):
+                        a = acc[ch]
+                        a[0] |= bits[ch] << a[1]
+                        a[1] += 1
+                        if a[1] == 8:
+                            blocks[ch].append(a[0])
+                            a[0] = 0
+                            a[1] = 0
+                        if len(blocks[ch]) >= 4096:
+                            out += blocks[ch][:4096]
+                            del blocks[ch][:4096]
+                else:
+                    for ch in range(2):
+                        a = acc[ch]
+                        a[0] = (a[0] << 1) | bits[ch]
+                        a[1] += 1
+                    if acc[0][1] == 16:
+                        marker = marker_state[0]
+                        for ch in range(2):
+                            v = acc[ch][0]
+                            out += bytes(
+                                [v & 0xff, (v >> 8) & 0xff,
+                                 marker])
+                            acc[ch] = [0, 0]
+                        marker_state[0] = (
+                            0xfa if marker == 0x05 else 0x05)
+                if len(out) >= 65536:
+                    yield bytes(out)
+                    out.clear()
+        if fmt == 'dsd':
+            for ch in range(2):
+                if blocks[ch]:
+                    out += blocks[ch]
+                    out += b'\x00' * (4096 - len(blocks[ch]))
+        if out:
+            yield bytes(out)
+
+    @staticmethod
+    def _flac_maxlen(stream):
+        head = b''
+        while len(head) < 42:
+            chunk = stream.read1(42 - len(head))
+            if not chunk:
+                break
+            head += chunk
+        if len(head) >= 42 and head[:4] == b'fLaC':
+            data = bytearray(head)
+            for i in range(21, 26):
+                data[i] = 0xFF
+            data[20] |= 0x0F
+            head = bytes(data)
+        if head:
+            yield head
+        while True:
+            chunk = stream.read1(16384)
+            if not chunk:
+                break
+            yield chunk
+
+    @staticmethod
+    def _dop_repack(head, resp):
+        """DSF -> DoP WAV: repack only, no conversion."""
+        import struct
+        # Parse DSF chunks in head; data chunk follows.
+        pos = 0
+        data_start = None
+        channels = 2
+        rate = 2822400
+        samples = 0
+        while pos + 12 <= len(head):
+            cid = head[pos:pos + 4]
+            size = struct.unpack(
+                '<Q', head[pos + 4:pos + 12])[0]
+            if cid == b'fmt ':
+                channels = struct.unpack(
+                    '<I', head[pos + 24:pos + 28])[0]
+                rate = struct.unpack(
+                    '<I', head[pos + 28:pos + 32])[0]
+                samples = struct.unpack(
+                    '<Q', head[pos + 36:pos + 44])[0]
+            if cid == b'data':
+                data_start = pos + 12
+                break
+            if size < 12:
+                break
+            pos += size
+        if data_start is None:
+            return
+        pcm_rate = rate // 16
+        byte_rate = pcm_rate * channels * 3
+        frames = samples // 16
+        data_size = frames * channels * 3
+        wav = (b'RIFF' + struct.pack(
+                   '<I', 36 + data_size)
+               + b'WAVEfmt ' + struct.pack(
+                   '<IHHIIHH', 16, 1, channels, pcm_rate,
+                   byte_rate, channels * 3, 24)
+               + b'data' + struct.pack('<I', data_size))
+        yield wav
+        buf = head[data_start:]
+        marker = 0x05
+        block = 4096
+        while True:
+            while len(buf) < block * channels:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            if len(buf) < block * channels:
+                break
+            out = bytearray()
+            chans = [buf[i * block:(i + 1) * block]
+                     for i in range(channels)]
+            buf = buf[block * channels:]
+            for i in range(0, block, 2):
+                for c in range(channels):
+                    # WAV is little-endian: marker is
+                    # the most significant byte, last.
+                    out += bytes((chans[c][i + 1],
+                                  chans[c][i],
+                                  marker))
+                marker ^= 0xFF
+            yield bytes(out)
+
+    def _serve_cached_file(self, handler, path, mime):
+        size = os.path.getsize(path)
+        start, end = 0, size - 1
+        rng = handler.headers.get('Range') or ''
+        if rng.startswith('bytes='):
+            try:
+                a, _, b = rng[6:].partition('-')
+                start = int(a) if a else 0
+                end = int(b) if b else size - 1
+            except ValueError:
+                start, end = 0, size - 1
+        end = min(end, size - 1)
+        if start or end != size - 1:
+            handler.send_response(206)
+            handler.send_header(
+                'Content-Range',
+                f'bytes {start}-{end}/{size}')
+        else:
+            handler.send_response(200)
+        handler.send_header('Content-Type', mime)
+        handler.send_header('Accept-Ranges', 'bytes')
+        handler.send_header('Content-Length',
+                            str(end - start + 1))
+        handler.send_header('Connection', 'close')
+        handler.close_connection = True
+        handler.end_headers()
+        sent = 0
+        if handler.command != 'HEAD':
+            with open(path, 'rb') as fh:
+                fh.seek(start)
+                remain = end - start + 1
+                while remain > 0:
+                    chunk = fh.read(min(65536, remain))
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+                    sent += len(chunk)
+                    remain -= len(chunk)
+        return sent
+
     def serve_transcode_media(self, handler, md5,
-                              upstream_path):
+                              upstream_path, fmt=None):
         settings = self.transcode_settings()
-        fmt = settings['format']
+        fmt = fmt if fmt in TRANSCODE_UUIDS else \
+            settings['format']
         log(f'transcode {md5[:8]} start format={fmt} '
-            f"bitrate={settings['bitrate']}k")
+            f"bitrate={settings['bitrates'].get(fmt, settings['bitrate'])}k")
+        cache_path = None
+        if fmt in ('flac', 'wav', 'dop'):
+            cache_dir = os.path.join(
+                os.path.expanduser('~'),
+                '.cache', 'kodi-dlna-proxy', 'transcode')
+            os.makedirs(cache_dir, exist_ok=True)
+            cache_path = os.path.join(
+                cache_dir, f'{md5}-{fmt}')
+            if os.path.exists(cache_path):
+                mime = {'flac': 'audio/x-flac',
+                        'wav': 'audio/wav',
+                        'dop': 'audio/wav'}[fmt]
+                try:
+                    sent = self._serve_cached_file(
+                        handler, cache_path, mime)
+                except (BrokenPipeError,
+                        ConnectionResetError):
+                    sent = 0
+                log(f'transcode {md5[:8]} cache '
+                    f'done bytes={sent}')
+                return
         try:
             conn, resp = self._media_attempt(
                 handler, upstream_path, strip_range=True)
@@ -5512,29 +5914,141 @@ class Proxy:
             return
         head = resp.read(65536)
         source_rate = self._source_sample_rate(head)
-        # Keep 44.1kHz-family sources at 44.1kHz and
-        # 48kHz-family at 48kHz; higher rates fold
-        # down by halving to the family rate.
-        out_rate = 48000
-        if source_rate:
-            rate = source_rate
-            while rate > 48000:
-                rate //= 2
-            if rate in (44100, 48000):
-                out_rate = rate
-        log(f'transcode {md5[:8]} source_rate='
-            f'{source_rate} out_rate={out_rate}')
-        codec = 'aac' if fmt == 'aac' else 'libmp3lame'
-        out_format = 'adts' if fmt == 'aac' else 'mp3'
-        cmd = ['ffmpeg', '-v', 'error',
-               '-probesize', '32768',
-               '-analyzeduration', '0',
-               '-i', 'pipe:0',
-               '-vn', '-c:a', codec,
-               '-b:a', f"{settings['bitrate']}k",
-               '-ar', str(out_rate),
-               '-flush_packets', '1',
-               '-f', out_format, 'pipe:1']
+        out_rate = 48000 if source_rate % 48000 == 0 \
+            and source_rate else 44100
+        if fmt == 'dop' and head[:4] == b'DSD ':
+            # Exact output length from the DSF header,
+            # for Content-Length and Range replies.
+            import struct as _struct
+            _channels, _samples, _pos = 2, 0, 0
+            while _pos + 12 <= len(head):
+                _cid = head[_pos:_pos + 4]
+                _size = _struct.unpack(
+                    '<Q', head[_pos + 4:_pos + 12])[0]
+                if _cid == b'fmt ':
+                    _channels = _struct.unpack(
+                        '<I', head[_pos + 24:_pos + 28])[0]
+                    _samples = _struct.unpack(
+                        '<Q', head[_pos + 36:_pos + 44])[0]
+                if _cid == b'data' or _size < 12:
+                    break
+                _pos += _size
+            total = (44 + (_samples // 16) * _channels * 3
+                     if _samples else None)
+            start, end = 0, None
+            _rng = handler.headers.get('Range') or ''
+            if total and _rng.startswith('bytes='):
+                try:
+                    _a, _, _b = _rng[6:].partition('-')
+                    start = int(_a) if _a else 0
+                    end = int(_b) if _b else total - 1
+                except ValueError:
+                    start, end = 0, None
+            if end is not None:
+                end = min(end, total - 1)
+            if start or (end is not None
+                         and end != total - 1):
+                handler.send_response(206)
+                handler.send_header(
+                    'Content-Range',
+                    f'bytes {start}-{end}/{total}')
+            else:
+                handler.send_response(200)
+                end = total - 1 if total else None
+            handler.send_header('Content-Type', 'audio/wav')
+            handler.send_header('Accept-Ranges', 'bytes')
+            if total:
+                handler.send_header(
+                    'Content-Length',
+                    str((end if end is not None
+                         else total - 1) - start + 1))
+            handler.send_header(
+                'transferMode.dlna.org', 'Streaming')
+            handler.send_header(
+                'contentFeatures.dlna.org',
+                'DLNA.ORG_OP=01;DLNA.ORG_CI=0;'
+                'DLNA.ORG_FLAGS='
+                '01700000000000000000000000000000')
+            handler.send_header('Connection', 'close')
+            handler.close_connection = True
+            handler.end_headers()
+            sent = 0
+            try:
+                if handler.command != 'HEAD':
+                    skip = start
+                    limit = (end - start + 1
+                             if end is not None else None)
+                    for chunk in self._dop_repack(
+                            head, resp):
+                        if skip >= len(chunk):
+                            skip -= len(chunk)
+                            continue
+                        if skip:
+                            chunk = chunk[skip:]
+                            skip = 0
+                        if limit is not None:
+                            chunk = chunk[:limit]
+                            limit -= len(chunk)
+                        handler.wfile.write(chunk)
+                        sent += len(chunk)
+                        if limit is not None \
+                                and limit <= 0:
+                            break
+            except (BrokenPipeError,
+                    ConnectionResetError):
+                pass
+            finally:
+                conn.close()
+            log(f'transcode {md5[:8]} done bytes={sent}')
+            return
+        mime = {'aac': 'audio/aac', 'mp3': 'audio/mpeg',
+                'flac': 'audio/x-flac', 'wav': 'audio/wav',
+                'dop': 'audio/wav',
+                'dsd': 'audio/x-dsf'}[fmt]
+        base = ['ffmpeg', '-v', 'error',
+                '-probesize', '32768',
+                '-analyzeduration', '0',
+                '-i', 'pipe:0', '-vn']
+        if fmt == 'aac':
+            cmd = base + ['-c:a', 'aac', '-b:a',
+                          f"{settings['bitrates'].get(fmt, settings['bitrate'])}k",
+                          '-ar', str(out_rate),
+                          '-flush_packets', '1',
+                          '-f', 'adts', 'pipe:1']
+        elif fmt == 'mp3':
+            cmd = base + ['-c:a', 'libmp3lame', '-b:a',
+                          f"{settings['bitrates'].get(fmt, settings['bitrate'])}k",
+                          '-ar', str(out_rate),
+                          '-flush_packets', '1',
+                          '-f', 'mp3', 'pipe:1']
+        elif fmt == 'flac':
+            rate = source_rate or 48000
+            if head[:4] == b'DSD ' or upstream_path.lower(
+            ).endswith(('.dsf', '.dff')):
+                rate = 88200
+            cmd = base + ['-c:a', 'flac',
+                          '-compression_level', '0',
+                          '-ar', str(rate),
+                          '-flush_packets', '1',
+                          '-f', 'flac', 'pipe:1']
+        elif fmt == 'wav':
+            rate = source_rate or 48000
+            if head[:4] == b'DSD ' or upstream_path.lower(
+            ).endswith(('.dsf', '.dff')):
+                rate = 88200
+            cmd = base + ['-c:a', 'pcm_s24le',
+                          '-ar', str(rate),
+                          '-f', 'wav', 'pipe:1']
+        else:
+            # dop / dsd: decode to float PCM at DSD64
+            # rate; the sigma-delta modulator and
+            # packing run in _dsd_transform below.
+            # NOTE: pure-Python modulation is far from
+            # realtime on a Pi 3; this is preparation
+            # for a faster server.
+            cmd = base + ['-ac', '2', '-ar', '2822400',
+                          '-c:a', 'pcm_f32le',
+                          '-f', 'f32le', 'pipe:1']
         try:
             proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE,
@@ -5551,7 +6065,7 @@ class Proxy:
             try:
                 if head:
                     proc.stdin.write(head)
-                while True:
+                while proc.poll() is None:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
@@ -5578,31 +6092,67 @@ class Proxy:
         threading.Thread(target=drain_stderr,
                          daemon=True).start()
         handler.send_response(200)
-        handler.send_header(
-            'Content-Type',
-            'audio/aac' if fmt == 'aac' else 'audio/mpeg')
+        handler.send_header('Content-Type', mime)
         handler.send_header('Connection', 'close')
         handler.send_header('Accept-Ranges', 'none')
         handler.send_header('transferMode.dlna.org',
                             'Streaming')
         handler.send_header(
             'contentFeatures.dlna.org',
-            'DLNA.ORG_OP=00;DLNA.ORG_CI=1;'
+            'DLNA.ORG_OP=01;DLNA.ORG_CI=0;'
             'DLNA.ORG_FLAGS=01700000000000000000000000000000')
         handler.close_connection = True
         handler.end_headers()
         sent = 0
         try:
             if handler.command != 'HEAD':
-                while True:
-                    chunk = proc.stdout.read1(16384)
-                    if not chunk:
-                        break
-                    handler.wfile.write(chunk)
-                    sent += len(chunk)
+                if fmt == 'flac':
+                    chunks = self._flac_maxlen(proc.stdout)
+                elif fmt in ('dop', 'dsd'):
+                    chunks = self._dsd_transform(
+                        proc.stdout, fmt)
+                else:
+                    chunks = iter(lambda: proc.stdout.read1(
+                        16384), b'')
+                cache_fh = None
+                if cache_path:
+                    cache_fh = open(
+                        cache_path + '.tmp', 'wb')
+                try:
+                    client_gone = False
+                    for chunk in chunks:
+                        if cache_fh:
+                            cache_fh.write(chunk)
+                            sent += len(chunk)
+                        if not client_gone:
+                            try:
+                                handler.wfile.write(chunk)
+                                if not cache_fh:
+                                    sent += len(chunk)
+                            except (BrokenPipeError,
+                                    ConnectionResetError):
+                                client_gone = True
+                                break
+                finally:
+                    if cache_fh:
+                        cache_fh.close()
+                        if sent > 1000000:
+                            os.replace(
+                                cache_path + '.tmp',
+                                cache_path)
+                        else:
+                            try:
+                                os.remove(
+                                    cache_path + '.tmp')
+                            except OSError:
+                                pass
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
             try:
                 proc.kill()
             except OSError:
@@ -7012,6 +7562,7 @@ input[type=number]{width:100%;box-sizing:border-box}
 <button class="tabbtn" id="tabbtn-vfolder" onclick="showTab('vfolder')">ルートメニュー管理</button>
 <button class="tabbtn" id="tabbtn-addon" onclick="showTab('addon')">KODIアドオン実行</button>
 <button class="tabbtn" id="tabbtn-hierarchy" onclick="showTab('hierarchy')">階層フォルダ</button>
+<button class="tabbtn" id="tabbtn-audioformat" onclick="showTab('audioformat')">音声フォーマット変換</button>
 <button class="tabbtn" id="tabbtn-maintenance" onclick="showTab('maintenance')">メンテナンス</button>
 <button class="tabbtn" id="tabbtn-shutdown" onclick="showTab('shutdown')">システムシャットダウン</button></p>
 <div class="toolbar" id="toolbar">
@@ -7170,6 +7721,22 @@ input[type=number]{width:100%;box-sizing:border-box}
 <p><button onclick="addHierarchyFolder()">＋ 階層フォルダを追加</button></p>
 </div>
 
+<div class="tab" id="tab-audioformat">
+<h2>音声フォーマット変換</h2>
+<p class="note">有効にすると、サーバー名の末尾に形式名（AAC、MP3）を付けた変換専用サーバーが別に表示されます。そのサーバーからは、ロスレス音源（FLAC・WAV・AIFF・DSF等）だけが変換されて転送され、MP3・AAC等はそのまま転送されます。変換にはffmpegが必要です。変換しながらの配信では、クライアント側のシークが効かない場合があります。変更は即時反映されますが、クライアントの一覧への反映には再検索が必要な場合があります。</p>
+<p><label>標準サーバー <select id="transcodeHideStandard" onchange="saveTranscode()"><option value="show">表示</option><option value="hide">非表示</option></select></label> <span class="note">デフォルト：全て無効、256kbps、標準サーバー表示</span></p>
+<div class="transcode-format"><p><label><input type="checkbox" id="transcodeOn-aac" onchange="saveTranscode()"> AACサーバー</label></p><p><label>サーバー名 <input id="transcodeName-aac" placeholder="デフォルト：標準サーバー名＋(AAC)" onchange="saveTranscode()"></label></p><p><label>ビットレート <select id="transcodeBitrate-aac" onchange="saveTranscode()"><option value="128">128kbps</option><option value="192">192kbps</option><option value="256">256kbps</option><option value="320">320kbps</option></select></label></p><p><label>アイコン <input type="file" accept="image/png,image/jpeg" onchange="uploadTranscodeIcon('aac',this)"></label></p></div>
+<div class="transcode-format"><p><label><input type="checkbox" id="transcodeOn-mp3" onchange="saveTranscode()"> MP3サーバー</label></p><p><label>サーバー名 <input id="transcodeName-mp3" placeholder="デフォルト：標準サーバー名＋(MP3)" onchange="saveTranscode()"></label></p><p><label>ビットレート <select id="transcodeBitrate-mp3" onchange="saveTranscode()"><option value="128">128kbps</option><option value="192">192kbps</option><option value="256">256kbps</option><option value="320">320kbps</option></select></label></p><p><label>アイコン <input type="file" accept="image/png,image/jpeg" onchange="uploadTranscodeIcon('mp3',this)"></label></p></div>
+
+
+
+
+<p><label><input type="checkbox" id="dsdToPcm" onchange="saveTranscode()"> DSF変換（標準サーバー）</label>
+<select id="dsdFormat" onchange="saveTranscode()"><option value="aac">AAC</option><option value="mp3">MP3</option></select></p>
+<p class="note">有効にすると、標準サーバーからDSF音源だけが選択した形式に変換されて転送されます。DSD／DoP非対応の端末で再生する場合に使います。Bitstream DSD (DoP) では、DSFヘッダーから長さを取得して付与します。他の音源はそのまま転送されます。</p>
+<p class="note">サーバー名とアイコンは形式ごとに変更できます。空欄の場合は標準サーバーの名前・アイコンに形式名を付けたものになります。</p>
+</div>
+
 <div class="tab" id="tab-maintenance">
 <h2>IPv6対応</h2>
 <p><label><input type="checkbox" id="ipv6Enabled"> IPv6対応を有効にする（変更後はプロキシ再起動が必要）</label> <span class="item-btns" data-item="ipv6_enabled"></span></p>
@@ -7213,27 +7780,6 @@ input[type=number]{width:100%;box-sizing:border-box}
 </select></label>
 <span class="note">デフォルト：[2.8MHz/1bit]形式</span> <span class="item-btns" data-item="dsf_label_format"></span></p>
 
-<h2>トランスコード</h2>
-<p class="note">有効にすると、サーバー名に（AAC）または（MP3）を付けたトランスコード専用サーバーが別に表示されます。そのサーバーからは、ロスレス音源（FLAC・WAV・AIFF・DSF等）だけが変換されて転送され、MP3・AAC等はそのまま転送されます。変換にはffmpegが必要です。変換しながらの配信では、クライアント側のシークが効かない場合があります。変更は即時反映されますが、クライアントの一覧への反映には再検索が必要な場合があります。</p>
-<p><label>トランスコード <select id="transcodeEnabled" onchange="saveTranscode()">
-<option value="off">無効</option>
-<option value="on">有効</option>
-</select></label>
-<label>形式 <select id="transcodeFormat" onchange="saveTranscode()">
-<option value="aac">AAC</option>
-<option value="mp3">MP3</option>
-</select></label>
-<label>ビットレート <select id="transcodeBitrate" onchange="saveTranscode()">
-<option value="128">128kbps</option>
-<option value="192">192kbps</option>
-<option value="256">256kbps</option>
-<option value="320">320kbps</option>
-</select></label>
-<label>標準サーバー <select id="transcodeHideStandard" onchange="saveTranscode()">
-<option value="show">表示</option>
-<option value="hide">非表示</option>
-</select></label>
-<span class="note">デフォルト：無効、AAC、256kbps、標準サーバー表示</span></p>
 
 <h2>プロキシ再起動</h2>
 <p class="note">設定を保存してからプロキシ自身を再起動します。再起動中は数秒間、閲覧と再生が止まります。</p>
@@ -7792,7 +8338,8 @@ async function load(){
   applyI18n();
   $('name').value=c.name||'';$('name').placeholder=c.default_name;
   entries=c.entries||[];pinned=c.pinned_entries||[];$('pinnedPages').value=c.pinned_pages??20;$('autoMax').value=c.auto_max??32;$('autoPages').value=c.auto_pages??20;renderEntries();renderPinned();
-  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';$('searchEnabled').value=c.search_enabled===false?'off':'on';$('sampleRateTitleEnabled').value=c.sample_rate_title_enabled===false?'off':'on';$('dsfLabelFormat').value=c.dsf_label_format||'mhz';const tc=c.transcode||{};$('transcodeEnabled').value=tc.enabled?'on':'off';$('transcodeFormat').value=tc.format||'aac';$('transcodeBitrate').value=String(tc.bitrate||256);$('transcodeHideStandard').value=tc.hide_standard?'hide':'show';hierarchyFolders=c.hierarchy_folders||[];hierarchyPlaylists=c.playlists||[];renderHierarchyFolders();itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
+  $('ipv6Enabled').checked=!!c.ipv6_enabled;$('filterDidlMode').value=c.filter_didl_mode||'filter1';$('gzipDidlMode').value=c.gzip_didl_mode||'off';$('searchEnabled').value=c.search_enabled===false?'off':'on';$('sampleRateTitleEnabled').value=c.sample_rate_title_enabled===false?'off':'on';$('dsfLabelFormat').value=c.dsf_label_format||'mhz';const tc=c.transcode||{};['aac','mp3'].forEach(f=>{$('transcodeOn-'+f).checked=(tc.enabled_formats||[]).includes(f);});
+['aac','mp3'].forEach(f=>{$('transcodeBitrate-'+f).value=String((tc.bitrates||{})[f]||tc.bitrate||256);});$('transcodeHideStandard').value=tc.hide_standard?'hide':'show';$('dsdToPcm').checked=!!tc.dsd_to_pcm;$('dsdFormat').value=tc.dsd_format||'aac';['aac','mp3'].forEach(f=>{const e=$('transcodeName-'+f);if(e)e.value=(tc.names||{})[f]||'';});hierarchyFolders=c.hierarchy_folders||[];hierarchyPlaylists=c.playlists||[];renderHierarchyFolders();itemHistory=c.item_history||{};renderItemButtons();renderKodiRestartHistory(c.kodi_restart_history);renderRegisteredAddons(c.registered_addons);$('kodiRpcUser').value=c.kodi_jsonrpc_username||'';$('kodiRpcPort').value=c.kodi_jsonrpc_port||8080;$('kodiRpcState').textContent=c.kodi_jsonrpc_has_password?'パスワード保存済み':'';
   const ip=$('iconPreview');
   ip.style.display=c.icon?'block':'none';
   $('iconDropText').style.display=c.icon?'none':'';
@@ -8054,11 +8601,19 @@ async function saveDsfLabelFormat(){
 async function saveTranscode(){
   const r=await fetch('/settings/api/transcode',{method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({enabled:$('transcodeEnabled').value==='on',
-      format:$('transcodeFormat').value,
-      bitrate:parseInt($('transcodeBitrate').value,10),
-      hide_standard:$('transcodeHideStandard').value==='hide'})});
+    body:JSON.stringify({
+      enabled_formats:['aac','mp3'].filter(f=>$('transcodeOn-'+f).checked),
+      bitrates:{aac:parseInt($('transcodeBitrate-aac').value,10),mp3:parseInt($('transcodeBitrate-mp3').value,10)},
+      hide_standard:$('transcodeHideStandard').value==='hide',
+      dsd_to_pcm:$('dsdToPcm').checked,
+      dsd_format:$('dsdFormat').value,
+      names:Object.fromEntries(['aac','mp3'].map(f=>[f,$('transcodeName-'+f).value]))})});
   msg(r.ok?'トランスコード設定を保存しました（即時反映）':'保存に失敗しました');
+}
+async function uploadTranscodeIcon(fmt,input){
+  if(!input.files||!input.files[0])return;
+  const r=await fetch('/settings/api/transcode-icon?format='+fmt,{method:'POST',body:input.files[0]});
+  msg(r.ok?'アイコンを保存しました（即時反映）':'アイコンの保存に失敗しました');
 }
 const HIERARCHY_FIELDS=[['origdecade','オリジナル年代'],['decade','年代'],['origyear','オリジナル年'],['year','年'],['artist','アーティスト'],['albumartist','アルバムアーティスト'],['genre','ジャンル'],['composer','作曲者'],['conductor','指揮者'],['smartplaylist','スマートプレイリスト選択'],['album','アルバム']];
 let hierarchyFolders=[],hierarchyPlaylists=[];
@@ -9366,14 +9921,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(device_description(
                 self.proxy.server_name(), self.proxy.icon_info(),
                 self.proxy.eventing))
-        elif path == '/transcode/description.xml':
+        elif re.fullmatch(
+                r'/transcode-(aac|mp3|flac|wav|dop|dsd)'
+                r'/description\.xml', path) or \
+                path == '/transcode/description.xml':
+            m = re.match(r'/transcode-([a-z0-9]+)/', path)
+            fmt = m.group(1) if m else \
+                self.proxy.transcode_settings()['format']
             self.send_body(device_description(
-                self.proxy.transcode_server_name(),
-                self.proxy.icon_info(), self.proxy.eventing,
-                uuid=TRANSCODE_UUIDS[
-                    self.proxy.transcode_settings()
-                    ['format']],
-                prefix='/transcode'))
+                self.proxy.transcode_server_name(fmt),
+                self.proxy.transcode_icon_info(fmt),
+                self.proxy.eventing,
+                uuid=TRANSCODE_UUIDS[fmt],
+                prefix=f'/transcode-{fmt}'))
+        elif path.startswith('/transcode/icon-'):
+            fmt = path.rsplit('.', 1)[0].rsplit('-', 1)[-1]
+            info = self.proxy.transcode_icon_info(fmt)
+            icon_path = self.proxy.transcode_icon_path(fmt)
+            if info and icon_path and path == info[0]:
+                with open(icon_path, 'rb') as fh:
+                    data = fh.read()
+                self.send_body(data, info[1], extra={
+                    'Cache-Control': 'max-age=3600'})
+            else:
+                self.send_body(b'not found\n', 'text/plain',
+                               status=404)
         elif path in ('/icon.png', '/icon.jpg'):
             info = self.proxy.icon_info()
             icon_path = self.proxy.icon_path()
@@ -9601,11 +10173,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.proxy.picker_containers(object_id, start))
             except Exception as exc:
                 self.send_json({'error': str(exc)}, status=502)
-        elif path in ('/ContentDirectory/description.xml',
-                      '/transcode/ContentDirectory/description.xml'):
+        elif path in ('/ContentDirectory/description.xml',) or \
+                re.fullmatch(r'/transcode-[a-z0-9]+'
+                             r'/ContentDirectory/description\.xml',
+                             path):
             self.send_body(cd_scpd())
-        elif path in ('/ConnectionManager/description.xml',
-                      '/transcode/ConnectionManager/description.xml'):
+        elif path in ('/ConnectionManager/description.xml',) or \
+                re.fullmatch(r'/transcode-[a-z0-9]+'
+                             r'/ConnectionManager/description\.xml',
+                             path):
             self.send_body(cm_scpd())
         elif path == '/stats':
             extra = (f'url_map={len(self.proxy.url_map)} '
@@ -9634,10 +10210,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_body(b'', 'text/plain', status=404)
         elif path.startswith('/transcode-media/'):
             rest = path[len('/transcode-media'):]
+            fmt = None
+            m = re.match(r'/([a-z0-9]+)(/.*)', rest)
+            if m and m.group(1) in TRANSCODE_UUIDS:
+                fmt, rest = m.group(1), m.group(2)
             match = MEDIA_MD5_RE.match(rest)
             if match:
                 self.proxy.serve_transcode_media(
-                    self, match.group(1), rest)
+                    self, match.group(1), rest, fmt=fmt)
             else:
                 self.send_body(b'not found\n', 'text/plain',
                                status=404)
@@ -9700,6 +10280,15 @@ class Handler(BaseHTTPRequestHandler):
                               'gzip-didl'):
                     result = self.proxy.save_gzip_didl_mode(
                         json.loads(body or b'{}').get('mode'))
+                    self.send_json({'ok': True, **result})
+                    return
+                elif path == '/settings/api/transcode-icon':
+                    fmt = urllib.parse.parse_qs(
+                        urllib.parse.urlparse(
+                            self.path).query).get(
+                                'format', [''])[0]
+                    result = self.proxy.set_transcode_icon(
+                        fmt, body)
                     self.send_json({'ok': True, **result})
                     return
                 elif path == '/settings/api/transcode':
@@ -9857,10 +10446,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({'error': str(exc)}, status=400)
             return
         soap_action = self.headers.get('SOAPAction', '""')
-        transcode_mode = path.startswith('/transcode/')
-        if transcode_mode:
+        transcode_mode = None
+        m = re.match(r'/transcode-([a-z0-9]+)(/.*)', path)
+        if m and m.group(1) in TRANSCODE_UUIDS:
+            transcode_mode = m.group(1)
+            path = m.group(2)
+        elif path.startswith('/transcode/'):
+            transcode_mode = self.proxy.transcode_settings(
+            )['format']
             path = path[len('/transcode'):]
-            log(f'transcode control {path}')
+        if transcode_mode:
+            log(f'transcode control {transcode_mode} {path}')
         try:
             action, args = parse_soap_action(body)
         except ET.ParseError:
@@ -10158,19 +10754,18 @@ def main():
             advertise_ip, args.port, proxy.server_name(),
             bind_ip=args.ssdp_bind_ip,
             visible=lambda: not (
-                proxy.transcode_settings()['enabled']
+                proxy.transcode_settings()['enabled_formats']
                 and proxy.transcode_settings()
                 ['hide_standard']))
         proxy.ssdp.start()
-        for _fmt in ('aac', 'mp3'):
+        for _fmt in TRANSCODE_UUIDS:
             proxy.ssdp.add_device(
-                f'{proxy.server_name()} ({_fmt.upper()})',
+                proxy.transcode_server_name(_fmt),
                 TRANSCODE_UUIDS[_fmt],
-                '/transcode/description.xml',
-                visible=lambda fmt=_fmt: (
-                    proxy.transcode_settings()['enabled']
-                    and proxy.transcode_settings()
-                    ['format'] == fmt))
+                f'/transcode-{_fmt}/description.xml',
+                visible=lambda fmt=_fmt: fmt in (
+                    proxy.transcode_settings()
+                    ['enabled_formats']))
         proxy.ssdp_transcode = proxy.ssdp
     if advertise_ip.startswith('127.'):
         log('advertised address is loopback; will retry '
