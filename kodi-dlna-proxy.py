@@ -87,7 +87,7 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.29.49'
+VERSION = '0.29.52'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
 # v0.24.2: per-folder switch for path-judged
 # years: split into '(path)' folders (default,
@@ -2354,7 +2354,7 @@ class Proxy:
                 'dsd_bitrate', 256),
             'dsd_format': (self.config.get('dsd_format')
                            if self.config.get('dsd_format')
-                           in ('flac', 'wav', 'wav441', 'wav4416', 'wavraw', 'aac', 'mp3', 'dop')
+                           in ('flac', 'wav', 'wav441', 'wav4416', 'wavraw', 'alac', 'aac', 'mp3', 'dop')
                            else 'aac'),
             'names': dict(self.config.get(
                 'transcode_names') or {}),
@@ -5520,7 +5520,7 @@ class Proxy:
             mime = {'aac': 'audio/mp4', 'mp3': 'audio/mpeg',
                     'flac': 'audio/x-flac', 'wav': 'audio/wav',
                     'wav441': 'audio/wav', 'wav4416': 'audio/wav',
-                    'wavraw': 'audio/wav',
+                    'wavraw': 'audio/wav', 'alac': 'audio/mp4',
                     'dop': 'audio/wav',
                     'dsd': 'audio/x-dsf',
                     'dsdpcm': 'audio/x-flac'}[fmt]
@@ -5594,6 +5594,8 @@ class Proxy:
                         text = f'[WAV {rate}/16bit]'
                     elif transcode_dsd and fmt == 'wavraw':
                         text = '[WAV 無変換]'
+                    elif transcode_dsd and fmt == 'alac':
+                        text = f'[ALAC {rate}/24bit]'
                     elif transcode_dsd and fmt in (
                             'flac', 'wav'):
                         text = (f"[{fmt.upper()} "
@@ -6117,10 +6119,10 @@ class Proxy:
                 if head[:4] == b'DSD ' or \
                         upstream_path.lower().endswith(
                             ('.dsf', '.dff')):
-                    if fmt in ('wav441', 'wav4416') and dsf:
+                    if fmt in ('wav441', 'wav4416', 'alac') and dsf:
                         rate = 48000 if dsf['rate'] % 48000 == 0 \
                             else 44100
-                    elif fmt in ('wav441', 'wav4416'):
+                    elif fmt in ('wav441', 'wav4416', 'alac'):
                         rate = 44100
                     else:
                         rate = 88200
@@ -6134,6 +6136,13 @@ class Proxy:
                                   '-ar', str(rate),
                                   '-flush_packets', '1',
                                   '-f', 'flac', 'pipe:1']
+                elif fmt == 'alac':
+                    cmd = base + ['-c:a', 'alac',
+                                  '-ar', str(rate),
+                                  '-movflags',
+                                  'frag_keyframe+empty_moov'
+                                  '+default_base_moof',
+                                  '-f', 'ipod', 'pipe:1']
                 elif fmt in ('wav', 'wav441', 'wav4416'):
                     codec = 'pcm_s16le' if fmt == 'wav4416' \
                         else 'pcm_s24le'
@@ -6311,7 +6320,7 @@ class Proxy:
         samples_per_block = 32768
         target_block = (first_frame * per_frame) // \
             samples_per_block
-        warmup = 32 if fmt in ('wav', 'wav441', 'wav4416') else 0
+        warmup = 4 if fmt in ('wav', 'wav441', 'wav4416') else 0
         seg_block = max(0, target_block - warmup)
         total_blocks = (dsf['samples'] +
                         samples_per_block - 1) // \
@@ -6429,9 +6438,8 @@ class Proxy:
                               'text/plain', status=416)
             return 0
         partial = None
-        if 0 < end - start + 1 <= 1024 * 1024 and \
-                start > 0 and \
-                not job['done'].is_set():
+        partial_end = None
+        if not job['done'].is_set():
             current = 0
             for path in (cache_path,
                          cache_path + '.tmp'):
@@ -6440,13 +6448,67 @@ class Proxy:
                         current, os.path.getsize(path))
                 except OSError:
                     pass
-            if start > current:
+            small_ahead = \
+                0 < end - start + 1 <= 1024 * 1024 and \
+                start > current
+            head_ahead = start < 1024 * 1024 and \
+                current < start + 262144 and \
+                end - start + 1 > 262144
+            if small_ahead or head_ahead:
+                pstart = max(start, 44)
+                pend = end if small_ahead else min(
+                    end, pstart + 262143)
                 try:
-                    partial = self._partial_range_bytes(
-                        handler, job, start, end, total)
+                    body = self._partial_range_bytes(
+                        handler, job, pstart, pend, total)
                 except Exception as exc:
                     log(f'transcode partial failed: {exc}')
-                    partial = None
+                    body = None
+                if body is not None:
+                    if start < 44:
+                        head = self._fetch_upstream_range(
+                            handler,
+                            job.get('upstream_path'),
+                            0, 65535)
+                        dsf = self._dsf_fmt(head) \
+                            if head else None
+                        fmt = job.get('fmt')
+                        if dsf:
+                            if fmt == 'dop':
+                                rate, bps = 176400, 3
+                            elif fmt == 'wav':
+                                rate, bps = 88200, 3
+                            else:
+                                rate = 48000 if \
+                                    dsf['rate'] % 48000 == 0 \
+                                    else 44100
+                                bps = 2 if fmt == 'wav4416' \
+                                    else 3
+                            ch = dsf['channels']
+                            data_size = total - 44
+                            header = (
+                                b'RIFF'
+                                + (36 + data_size).to_bytes(
+                                    4, 'little')
+                                + b'WAVEfmt '
+                                + (16).to_bytes(4, 'little')
+                                + (1).to_bytes(2, 'little')
+                                + ch.to_bytes(2, 'little')
+                                + rate.to_bytes(4, 'little')
+                                + (rate * ch * bps).to_bytes(
+                                    4, 'little')
+                                + (ch * bps).to_bytes(
+                                    2, 'little')
+                                + (bps * 8).to_bytes(
+                                    2, 'little')
+                                + b'data'
+                                + data_size.to_bytes(
+                                    4, 'little'))
+                            partial = header[start:44] + body
+                            partial_end = pend
+                    else:
+                        partial = body
+                        partial_end = pend
         if start or end != total - 1:
             handler.send_response(206)
             handler.send_header(
@@ -6470,13 +6532,18 @@ class Proxy:
         handler.end_headers()
         if handler.command == 'HEAD':
             return 0
+        sent0 = 0
+        resume = start
         if partial is not None:
             handler.wfile.write(partial)
-            return len(partial)
+            sent0 = len(partial)
+            resume = partial_end + 1
+            if resume > end:
+                return sent0
         tmp_path = cache_path + '.tmp'
         fh = None
-        sent = 0
-        pos = start
+        sent = sent0
+        pos = resume
         last_growth = time.perf_counter()
         try:
             while pos <= end:
@@ -6524,7 +6591,7 @@ class Proxy:
                               upstream_path, fmt=None):
         settings = self.transcode_settings()
         fmt = fmt if fmt in ('aac', 'mp3', 'flac', 'wav',
-                             'wav441', 'wav4416', 'wavraw',
+                             'wav441', 'wav4416', 'wavraw', 'alac',
                              'dop', 'dsd') else \
             settings['format']
         if upstream_path.lower().endswith(
@@ -6546,7 +6613,7 @@ class Proxy:
                 handler, md5, media_path=upstream_path,
                 mime_override='audio/wav')
         cache_path = None
-        if fmt in ('flac', 'wav', 'wav441', 'wav4416', 'dop'):
+        if fmt in ('flac', 'wav', 'wav441', 'wav4416', 'alac', 'dop'):
             cache_dir = os.path.join(
                 os.path.expanduser('~'),
                 '.cache', 'kodi-dlna-proxy', 'transcode')
@@ -6559,7 +6626,55 @@ class Proxy:
                     'wav': 'audio/wav',
                     'wav441': 'audio/wav',
                     'wav4416': 'audio/wav',
+                    'alac': 'audio/mp4',
                     'dop': 'audio/wav'}[fmt]
+            if not os.path.exists(cache_path) and \
+                    (handler.headers.get('Range') or '') == \
+                    'bytes=0-1' and fmt in (
+                        'wav', 'wav441', 'wav4416', 'dop'):
+                # Probe only: answer from the DSF header
+                # without starting a conversion, so queue
+                # probes do not pile up conversions.
+                head = self._fetch_upstream_range(
+                    handler, upstream_path, 0, 65535)
+                dsf = self._dsf_fmt(head) if head else None
+                if dsf and dsf['samples']:
+                    if fmt == 'dop':
+                        wav_rate, divisor, bps = 176400, 16, 3
+                    elif fmt == 'wav':
+                        wav_rate, divisor, bps = 88200, 32, 3
+                    else:
+                        wav_rate = 48000 if \
+                            dsf['rate'] % 48000 == 0 else 44100
+                        divisor = max(
+                            1, dsf['rate'] // wav_rate)
+                        bps = 2 if fmt == 'wav4416' else 3
+                    frames = dsf['samples'] // divisor
+                    data_size = frames * dsf['channels'] * bps
+                    total = 44 + data_size
+                    handler.send_response(206)
+                    handler.send_header(
+                        'Content-Range',
+                        f'bytes 0-1/{total}')
+                    handler.send_header('Content-Type', mime)
+                    handler.send_header(
+                        'Accept-Ranges', 'bytes')
+                    handler.send_header('Content-Length', '2')
+                    handler.send_header(
+                        'transferMode.dlna.org', 'Streaming')
+                    handler.send_header(
+                        'contentFeatures.dlna.org',
+                        'DLNA.ORG_OP=01;DLNA.ORG_CI=0;'
+                        'DLNA.ORG_FLAGS='
+                        '01700000000000000000000000000000')
+                    handler.send_header('Connection', 'close')
+                    handler.close_connection = True
+                    handler.end_headers()
+                    if handler.command != 'HEAD':
+                        handler.wfile.write(b'RI')
+                    log(f'transcode {md5[:8]} probe answered '
+                        f'without conversion format={fmt}')
+                    return
             if not os.path.exists(cache_path):
                 with self.transcode_convert_locks_lock:
                     job = self.transcode_jobs.get(
@@ -6741,6 +6856,7 @@ class Proxy:
                 'wav441': 'audio/wav',
                 'wav4416': 'audio/wav',
                 'wavraw': 'audio/wav',
+                'alac': 'audio/mp4',
                 'dop': 'audio/wav',
                 'dsd': 'audio/x-dsf'}[fmt]
         base = ['ffmpeg', '-v', 'error',
@@ -6769,6 +6885,19 @@ class Proxy:
                           '-ar', str(rate),
                           '-flush_packets', '1',
                           '-f', 'flac', 'pipe:1']
+        elif fmt == 'alac':
+            dsf_head = self._dsf_fmt(head)
+            if dsf_head:
+                rate = 48000 if dsf_head['rate'] % 48000 == 0 \
+                    else 44100
+            else:
+                rate = source_rate or 44100
+            cmd = base + ['-c:a', 'alac',
+                          '-ar', str(rate),
+                          '-movflags',
+                          'frag_keyframe+empty_moov'
+                          '+default_base_moof',
+                          '-f', 'ipod', 'pipe:1']
         elif fmt in ('wav', 'wav441', 'wav4416'):
             rate = source_rate or 48000
             dsf_head = self._dsf_fmt(head)
@@ -6843,7 +6972,7 @@ class Proxy:
         handler.send_header('Connection', 'close')
         handler.send_header('Accept-Ranges', 'none')
         if fmt in ('aac', 'mp3', 'flac', 'wav', 'wav441',
-                   'wav4416', 'wavraw', 'dop',
+                   'wav4416', 'wavraw', 'alac', 'dop',
                    'dsd'):
             handler.send_header(
                 'transferMode.dlna.org', 'Streaming')
@@ -11000,7 +11129,7 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r'/([a-z0-9]+)(/.*)', rest)
             if m and m.group(1) in ('aac', 'mp3', 'flac',
                                     'wav', 'wav441', 'wav4416',
-                                    'wavraw', 'dop', 'dsd'):
+                                    'wavraw', 'alac', 'dop', 'dsd'):
                 fmt, rest = m.group(1), m.group(2)
             match = MEDIA_MD5_RE.match(rest)
             if match:
