@@ -87,7 +87,7 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.29.52'
+VERSION = '0.29.54'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
 # v0.24.2: per-folder switch for path-judged
 # years: split into '(path)' folders (default,
@@ -6673,7 +6673,7 @@ class Proxy:
                     if handler.command != 'HEAD':
                         handler.wfile.write(b'RI')
                     log(f'transcode {md5[:8]} probe answered '
-                        f'without conversion format={fmt}')
+                        f'format={fmt}')
                     return
             if not os.path.exists(cache_path):
                 with self.transcode_convert_locks_lock:
