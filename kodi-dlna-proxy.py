@@ -80,11 +80,14 @@ TRANSCODE_UUIDS = {
         f'kodi-dlna-proxy-transcode-{fmt}@'
         f'{socket.gethostname()}'))
     for fmt in ('aac', 'mp3', 'dsd')}
+_BIT_REVERSE = bytes(
+    int(f'{i:08b}'[::-1], 2) for i in range(256))
+TRANSCODE_CACHE_MAX_BYTES = 500 * 1024 * 1024
 CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.29.31'
+VERSION = '0.29.47'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
 # v0.24.2: per-folder switch for path-judged
 # years: split into '(path)' folders (default,
@@ -1019,6 +1022,12 @@ class Proxy:
         self.kodi_restart_lock = threading.Lock()
         self.kodi_restart_state = {'running': False}
         self.expand_cache = {}
+        self.transcode_convert_locks = {}
+        self.transcode_convert_locks_lock = \
+            threading.Lock()
+        self.transcode_jobs = {}
+        self.transcode_convert_semaphore = \
+            threading.Semaphore(1)
         self.expand_refreshing = set()
         self.expand_lock = threading.Lock()
         self.catalog_cache = (0.0, None)
@@ -5537,6 +5546,16 @@ class Proxy:
                 attrs = re.sub(
                     rb' size=&quot;[0-9]+&quot;', b'',
                     match.group(3))
+                attrs = re.sub(
+                    rb'^:[^&]*?&quot;', b':*&quot;',
+                    attrs, count=1)
+                for _attr in (b'sampleFrequency',
+                              b'bitsPerSample',
+                              b'bitrate'):
+                    attrs = re.sub(
+                        rb' ' + _attr +
+                        rb'=&quot;[0-9]+&quot;',
+                        b'', attrs)
                 return (match.group(1) + mime.encode()
                         + attrs
                         + b'http://' + host.encode()
@@ -5621,7 +5640,8 @@ class Proxy:
         return body
 
     def _media_attempt(self, handler, path=None,
-                       strip_range=False):
+                       strip_range=False, method=None,
+                       range_header=None):
         parsed = urllib.parse.urlparse(self.upstream.cd_control)
         conn = http.client.HTTPConnection(
             parsed.hostname, parsed.port or 80, timeout=30)
@@ -5634,7 +5654,10 @@ class Proxy:
             value = handler.headers.get(name)
             if value:
                 headers[name] = value
-        conn.request(handler.command, path or handler.path,
+        if range_header:
+            headers['Range'] = range_header
+        conn.request(method or handler.command,
+                     path or handler.path,
                      headers=headers)
         return conn, conn.getresponse()
 
@@ -5754,7 +5777,7 @@ class Proxy:
             yield bytes(out)
 
     @staticmethod
-    def _flac_maxlen(stream):
+    def _flac_maxlen(stream, total_samples=None):
         head = b''
         while len(head) < 42:
             chunk = stream.read1(42 - len(head))
@@ -5763,9 +5786,17 @@ class Proxy:
             head += chunk
         if len(head) >= 42 and head[:4] == b'fLaC':
             data = bytearray(head)
-            for i in range(21, 26):
-                data[i] = 0xFF
-            data[20] |= 0x0F
+            # STREAMINFO total-samples is the low
+            # nibble of byte 21 plus bytes 22-25;
+            # byte 20 and the high nibble of 21
+            # carry channels and bits-per-sample.
+            total = (total_samples
+                     if total_samples else (1 << 36) - 1)
+            total = min(total, (1 << 36) - 1)
+            data[21] = ((data[21] & 0xF0)
+                        | ((total >> 32) & 0x0F))
+            data[22:26] = (total & 0xFFFFFFFF).to_bytes(
+                4, 'big')
             head = bytes(data)
         if head:
             yield head
@@ -5818,7 +5849,8 @@ class Proxy:
         buf = head[data_start:]
         marker = 0x05
         block = 4096
-        while True:
+        remaining = data_size or None
+        while remaining is None or remaining > 0:
             while len(buf) < block * channels:
                 chunk = resp.read(65536)
                 if not chunk:
@@ -5827,7 +5859,11 @@ class Proxy:
             if len(buf) < block * channels:
                 break
             out = bytearray()
+            # DSF stores DSD bits LSB-first; DoP
+            # carries them MSB-first, so each byte
+            # must be bit-reversed.
             chans = [buf[i * block:(i + 1) * block]
+                     .translate(_BIT_REVERSE)
                      for i in range(channels)]
             buf = buf[block * channels:]
             for i in range(0, block, 2):
@@ -5838,7 +5874,13 @@ class Proxy:
                                   chans[c][i],
                                   marker))
                 marker ^= 0xFF
-            yield bytes(out)
+            # DSF data is padded to whole blocks;
+            # do not emit beyond the declared frames.
+            if remaining is None:
+                yield bytes(out)
+            else:
+                yield bytes(out[:remaining])
+                remaining -= min(len(out), remaining)
 
     def _serve_cached_file(self, handler, path, mime):
         size = os.path.getsize(path)
@@ -5863,6 +5905,13 @@ class Proxy:
         handler.send_header('Accept-Ranges', 'bytes')
         handler.send_header('Content-Length',
                             str(end - start + 1))
+        handler.send_header(
+            'transferMode.dlna.org', 'Streaming')
+        handler.send_header(
+            'contentFeatures.dlna.org',
+            'DLNA.ORG_OP=01;DLNA.ORG_CI=0;'
+            'DLNA.ORG_FLAGS='
+            '01700000000000000000000000000000')
         handler.send_header('Connection', 'close')
         handler.close_connection = True
         handler.end_headers()
@@ -5880,17 +5929,575 @@ class Proxy:
                     remain -= len(chunk)
         return sent
 
+    @staticmethod
+    def _dsf_samples(head):
+        if head[:4] != b'DSD ':
+            return None
+        pos = 0
+        while pos + 12 <= len(head):
+            cid = head[pos:pos + 4]
+            size = int.from_bytes(
+                head[pos + 4:pos + 12], 'little')
+            if cid == b'fmt ':
+                return int.from_bytes(
+                    head[pos + 36:pos + 44], 'little')
+            if cid == b'data' or size < 12:
+                break
+            pos += size
+        return None
+
+    @staticmethod
+    def _dsf_fmt(head):
+        if head[:4] != b'DSD ':
+            return None
+        pos = 0
+        while pos + 12 <= len(head):
+            cid = head[pos:pos + 4]
+            size = int.from_bytes(
+                head[pos + 4:pos + 12], 'little')
+            if cid == b'fmt ':
+                return {
+                    'channels': int.from_bytes(
+                        head[pos + 24:pos + 28], 'little'),
+                    'rate': int.from_bytes(
+                        head[pos + 28:pos + 32], 'little'),
+                    'samples': int.from_bytes(
+                        head[pos + 36:pos + 44], 'little'),
+                }
+            if cid == b'data' or size < 12:
+                break
+            pos += size
+        return None
+
+    @staticmethod
+    def _patch_wav_sizes(path):
+        size = os.path.getsize(path)
+        with open(path, 'r+b') as fh:
+            head = fh.read(4096)
+            if head[:4] != b'RIFF':
+                return
+            fh.seek(4)
+            fh.write((size - 8).to_bytes(4, 'little'))
+            pos = 12
+            while pos + 8 <= len(head):
+                cid = head[pos:pos + 4]
+                csize = int.from_bytes(
+                    head[pos + 4:pos + 8], 'little')
+                if cid == b'data':
+                    fh.seek(pos + 4)
+                    fh.write((size - pos - 8).to_bytes(
+                        4, 'little'))
+                    return
+                if csize == 0xFFFFFFFF:
+                    return
+                pos += 8 + csize + (csize & 1)
+
+    @staticmethod
+    def _evict_transcode_cache(cache_dir, keep_path):
+        try:
+            entries = []
+            total = 0
+            for name in os.listdir(cache_dir):
+                if name.endswith('.tmp'):
+                    continue
+                path = os.path.join(cache_dir, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                if not os.path.isfile(path):
+                    continue
+                entries.append((st.st_mtime, st.st_size,
+                                path))
+                total += st.st_size
+            entries.sort()
+            for _mtime, size, path in entries:
+                if total <= TRANSCODE_CACHE_MAX_BYTES:
+                    break
+                if path == keep_path:
+                    continue
+                try:
+                    os.remove(path)
+                    total -= size
+                    log(f'transcode cache evicted '
+                        f'{os.path.basename(path)} '
+                        f'{size} bytes')
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _convert_to_cache(self, handler, md5,
+                          upstream_path, fmt, cache_path,
+                          job=None):
+        """Convert fully into the cache file.
+
+        AppleCoreMedia probes with Range bytes=0-1 and
+        then asks for the tail; a length-unknown
+        conversion stream is rejected, and a tail
+        request cannot be answered from a stream.
+        Converting first lets the cached file be
+        served with exact length and Range.
+        """
+        t0 = time.perf_counter()
+        try:
+            conn, resp = self._media_attempt(
+                handler, upstream_path, strip_range=True,
+                method='GET')
+            log(f'transcode {md5[:8]} upstream '
+                f'status={resp.status} '
+                f"type={resp.getheader('Content-Type')}")
+        except Exception as exc:
+            log(f'transcode {md5[:8]} upstream failed: '
+                f'{exc}')
+            return False
+        if resp.status not in (200, 206):
+            resp.read()
+            conn.close()
+            return False
+        head = resp.read(65536)
+        source_rate = self._source_sample_rate(head)
+        dsf = self._dsf_fmt(head)
+        wav_header = None
+        if job is not None and dsf and dsf['samples']:
+            if fmt == 'dop':
+                frames = dsf['samples'] // 16
+                job['total'] = 44 + frames * \
+                    dsf['channels'] * 3
+            elif fmt == 'wav':
+                frames = dsf['samples'] // 32
+                data_size = frames * dsf['channels'] * 3
+                job['total'] = 44 + data_size
+                import struct as _struct
+                wav_header = (
+                    b'RIFF' + _struct.pack(
+                        '<I', 36 + data_size)
+                    + b'WAVEfmt ' + _struct.pack(
+                        '<IHHIIHH', 16, 1,
+                        dsf['channels'], 88200,
+                        88200 * dsf['channels'] * 3,
+                        dsf['channels'] * 3, 24)
+                    + b'data' + _struct.pack(
+                        '<I', data_size))
+        tmp_path = cache_path + '.tmp'
+        written = 0
+        proc = None
+        # One conversion at a time: parallel
+        # conversions overload small hardware and
+        # delay every track.  Total length above is
+        # already known, so queued tracks can still
+        # answer probes and tail requests.
+        self.transcode_convert_semaphore.acquire()
+        try:
+            if fmt == 'dop' and head[:4] == b'DSD ':
+                chunks = self._dop_repack(head, resp)
+                with open(tmp_path, 'wb') as fh:
+                    for chunk in chunks:
+                        fh.write(chunk)
+                        fh.flush()
+                        written += len(chunk)
+            else:
+                rate = source_rate or 48000
+                if head[:4] == b'DSD ' or \
+                        upstream_path.lower().endswith(
+                            ('.dsf', '.dff')):
+                    rate = 88200
+                base = ['ffmpeg', '-v', 'error',
+                        '-probesize', '32768',
+                        '-analyzeduration', '0',
+                        '-i', 'pipe:0', '-vn']
+                if fmt == 'flac':
+                    cmd = base + ['-c:a', 'flac',
+                                  '-compression_level', '0',
+                                  '-ar', str(rate),
+                                  '-flush_packets', '1',
+                                  '-f', 'flac', 'pipe:1']
+                elif fmt == 'wav':
+                    cmd = base + ['-c:a', 'pcm_s24le',
+                                  '-ar', str(rate),
+                                  '-f',
+                                  's24le' if wav_header
+                                  else 'wav',
+                                  'pipe:1']
+                else:
+                    conn.close()
+                    return False
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE)
+
+                def feed():
+                    try:
+                        if head:
+                            proc.stdin.write(head)
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            proc.stdin.write(chunk)
+                    except (BrokenPipeError,
+                            ConnectionResetError, OSError):
+                        pass
+                    finally:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                        conn.close()
+
+                threading.Thread(
+                    target=feed, daemon=True).start()
+
+                def drain_stderr():
+                    try:
+                        tail = proc.stderr.read().decode(
+                            'utf-8', 'replace').strip()
+                        if tail:
+                            log(f'transcode {md5[:8]} '
+                                f'ffmpeg: {tail[-300:]}')
+                    except Exception:
+                        pass
+
+                threading.Thread(
+                    target=drain_stderr,
+                    daemon=True).start()
+                if fmt == 'flac':
+                    samples = self._dsf_samples(head)
+                    chunks = self._flac_maxlen(
+                        proc.stdout,
+                        total_samples=(samples // 32
+                                       if samples else None))
+                else:
+                    chunks = iter(
+                        lambda: proc.stdout.read1(16384),
+                        b'')
+                with open(tmp_path, 'wb') as fh:
+                    if wav_header:
+                        fh.write(wav_header)
+                        fh.flush()
+                        written += len(wav_header)
+                    for chunk in chunks:
+                        fh.write(chunk)
+                        fh.flush()
+                        written += len(chunk)
+                proc.wait(timeout=60)
+                if proc.returncode != 0:
+                    log(f'transcode {md5[:8]} ffmpeg '
+                        f'exit={proc.returncode}')
+                    raise OSError('ffmpeg failed')
+            if written <= 0:
+                raise OSError('empty conversion')
+            if fmt == 'wav':
+                self._patch_wav_sizes(tmp_path)
+            os.replace(tmp_path, cache_path)
+            self._evict_transcode_cache(
+                os.path.dirname(cache_path), cache_path)
+        except Exception as exc:
+            log(f'transcode {md5[:8]} convert failed: '
+                f'{exc}')
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            return False
+        finally:
+            self.transcode_convert_semaphore.release()
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+        log(f'transcode {md5[:8]} converted format={fmt} '
+            f'bytes={written} '
+            f'{(time.perf_counter() - t0):.1f}s')
+        return True
+
+    def _fetch_upstream_range(self, handler,
+                              upstream_path, start, end):
+        conn, resp = self._media_attempt(
+            handler, upstream_path, strip_range=True,
+            method='GET',
+            range_header=f'bytes={start}-{end}')
+        try:
+            if resp.status not in (200, 206):
+                resp.read()
+                return None
+            return resp.read()
+        finally:
+            conn.close()
+
+    def _partial_range_bytes(self, handler, job,
+                             start, end, total):
+        """Generate a small range (e.g. the tail probe)
+        from the corresponding DSF segment only, so
+        the client does not wait for full conversion.
+        """
+        fmt = job.get('fmt')
+        if fmt not in ('wav', 'dop') or start < 44:
+            return None
+        upstream_path = job.get('upstream_path')
+        head = self._fetch_upstream_range(
+            handler, upstream_path, 0, 65535)
+        if not head or head[:4] != b'DSD ':
+            return None
+        dsf = self._dsf_fmt(head)
+        if not dsf or not dsf['samples']:
+            return None
+        # Locate fmt chunk and data chunk in head.
+        pos = 0
+        fmt_chunk = None
+        data_start = None
+        while pos + 12 <= len(head):
+            cid = head[pos:pos + 4]
+            size = int.from_bytes(
+                head[pos + 4:pos + 12], 'little')
+            if cid == b'fmt ':
+                fmt_chunk = bytearray(
+                    head[pos:pos + size])
+            if cid == b'data':
+                data_start = pos + 12
+                break
+            if size < 12:
+                break
+            pos += size
+        if fmt_chunk is None or data_start is None:
+            return None
+        channels = dsf['channels']
+        frame_bytes = channels * 3
+        # PCM frames in the output WAV/DoP file.
+        first_frame = (start - 44) // frame_bytes
+        last_frame = (end - 44) // frame_bytes
+        # DSD samples per output frame: WAV 32, DoP 16.
+        per_frame = 32 if fmt == 'wav' else 16
+        # DSF blocks: 4096 bytes per channel,
+        # 32768 DSD samples per block.
+        samples_per_block = 32768
+        target_block = (first_frame * per_frame) // \
+            samples_per_block
+        warmup = 32 if fmt == 'wav' else 0
+        seg_block = max(0, target_block - warmup)
+        total_blocks = (dsf['samples'] +
+                        samples_per_block - 1) // \
+            samples_per_block
+        end_block = min(
+            total_blocks,
+            (last_frame * per_frame) //
+            samples_per_block + 1)
+        seg_start = data_start + seg_block * 4096 * \
+            channels
+        seg_end = data_start + end_block * 4096 * \
+            channels - 1
+        segment = self._fetch_upstream_range(
+            handler, upstream_path, seg_start, seg_end)
+        if not segment:
+            return None
+        seg_frames = (seg_block * samples_per_block) // \
+            per_frame
+        if fmt == 'dop':
+            # Repack segment frames with marker parity
+            # matching the absolute frame index.
+            out = bytearray()
+            block = 4096
+            frame = seg_frames
+            buf = segment
+            while len(buf) >= block * channels:
+                chans = [
+                    buf[i * block:(i + 1) * block]
+                    .translate(_BIT_REVERSE)
+                    for i in range(channels)]
+                buf = buf[block * channels:]
+                for i in range(0, block, 2):
+                    marker = 0x05 if frame % 2 == 0 \
+                        else 0xFA
+                    for c in range(channels):
+                        out += bytes((chans[c][i + 1],
+                                      chans[c][i],
+                                      marker))
+                    frame += 1
+            data = bytes(out)
+        else:
+            # Build a small DSF from the segment and
+            # decode only that part.
+            seg_samples = (end_block - seg_block) * \
+                samples_per_block
+            fmt_chunk[36:44] = seg_samples.to_bytes(
+                8, 'little')
+            total_size = 28 + len(fmt_chunk) + 12 + \
+                len(segment)
+            dsf_bytes = (
+                b'DSD ' + (28).to_bytes(8, 'little')
+                + total_size.to_bytes(8, 'little')
+                + (0).to_bytes(8, 'little')
+                + bytes(fmt_chunk)
+                + b'data'
+                + (12 + len(segment)).to_bytes(
+                    8, 'little')
+                + segment)
+            proc = subprocess.run(
+                ['ffmpeg', '-v', 'error',
+                 '-probesize', '32768',
+                 '-analyzeduration', '0',
+                 '-i', 'pipe:0', '-vn',
+                 '-c:a', 'pcm_s24le', '-ar', '88200',
+                 '-f', 's24le', 'pipe:1'],
+                input=dsf_bytes,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=60)
+            if proc.returncode != 0:
+                log('transcode partial ffmpeg failed: '
+                    + proc.stderr.decode(
+                        'utf-8', 'replace')[-200:])
+                return None
+            data = proc.stdout
+        # Slice the requested byte range out of the
+        # segment output.
+        offset = (first_frame - seg_frames) * \
+            frame_bytes + (start - 44) % frame_bytes
+        result = data[offset:offset + (end - start + 1)]
+        if len(result) != end - start + 1:
+            log(f'transcode partial short: '
+                f'{len(result)} of {end - start + 1}')
+            return None
+        log(f"transcode {job.get('md5', '')[:8]} "
+            f'partial range {start}-{end} '
+            f'format={fmt}')
+        return result
+
+    def _serve_growing_file(self, handler, job,
+                            cache_path, mime, total):
+        """Serve a range from a file still converting.
+
+        Total length is known in advance (WAV/DoP), so
+        headers can go out immediately; body bytes are
+        read as the conversion writes them, waiting
+        when the request runs ahead of it (tail probe).
+        """
+        start, end = 0, total - 1
+        rng = handler.headers.get('Range') or ''
+        if rng.startswith('bytes='):
+            try:
+                a, _, b = rng[6:].partition('-')
+                start = int(a) if a else 0
+                end = int(b) if b else total - 1
+            except ValueError:
+                start, end = 0, total - 1
+        end = min(end, total - 1)
+        if start > end:
+            handler.send_body(b'range not satisfiable\n',
+                              'text/plain', status=416)
+            return 0
+        partial = None
+        if 0 < end - start + 1 <= 1024 * 1024 and \
+                start > 0 and \
+                not job['done'].is_set():
+            current = 0
+            for path in (cache_path,
+                         cache_path + '.tmp'):
+                try:
+                    current = max(
+                        current, os.path.getsize(path))
+                except OSError:
+                    pass
+            if start > current:
+                try:
+                    partial = self._partial_range_bytes(
+                        handler, job, start, end, total)
+                except Exception as exc:
+                    log(f'transcode partial failed: {exc}')
+                    partial = None
+        if start or end != total - 1:
+            handler.send_response(206)
+            handler.send_header(
+                'Content-Range',
+                f'bytes {start}-{end}/{total}')
+        else:
+            handler.send_response(200)
+        handler.send_header('Content-Type', mime)
+        handler.send_header('Accept-Ranges', 'bytes')
+        handler.send_header('Content-Length',
+                            str(end - start + 1))
+        handler.send_header(
+            'transferMode.dlna.org', 'Streaming')
+        handler.send_header(
+            'contentFeatures.dlna.org',
+            'DLNA.ORG_OP=01;DLNA.ORG_CI=0;'
+            'DLNA.ORG_FLAGS='
+            '01700000000000000000000000000000')
+        handler.send_header('Connection', 'close')
+        handler.close_connection = True
+        handler.end_headers()
+        if handler.command == 'HEAD':
+            return 0
+        if partial is not None:
+            handler.wfile.write(partial)
+            return len(partial)
+        tmp_path = cache_path + '.tmp'
+        fh = None
+        sent = 0
+        pos = start
+        last_growth = time.perf_counter()
+        try:
+            while pos <= end:
+                if fh is None:
+                    for path in (cache_path, tmp_path):
+                        try:
+                            fh = open(path, 'rb')
+                            break
+                        except OSError:
+                            continue
+                    if fh is None:
+                        if job['done'].is_set():
+                            break
+                        time.sleep(0.05)
+                        continue
+                    fh.seek(pos)
+                chunk = fh.read(
+                    min(65536, end - pos + 1))
+                if chunk:
+                    handler.wfile.write(chunk)
+                    sent += len(chunk)
+                    pos += len(chunk)
+                    last_growth = time.perf_counter()
+                    continue
+                if job['done'].is_set():
+                    # Conversion finished; the file may
+                    # have been renamed since opening.
+                    if os.path.exists(cache_path) and \
+                            fh.name != cache_path:
+                        fh.close()
+                        fh = open(cache_path, 'rb')
+                        fh.seek(pos)
+                        continue
+                    break
+                if time.perf_counter() - last_growth > 120:
+                    log('transcode growing serve stalled')
+                    break
+                time.sleep(0.05)
+        finally:
+            if fh is not None:
+                fh.close()
+        return sent
+
     def serve_transcode_media(self, handler, md5,
                               upstream_path, fmt=None):
         settings = self.transcode_settings()
-        fmt = fmt if fmt in TRANSCODE_UUIDS else \
+        fmt = fmt if fmt in ('aac', 'mp3', 'flac', 'wav',
+                             'dop', 'dsd') else \
             settings['format']
         if upstream_path.lower().endswith(
                 ('.dsf', '.dff')):
             settings.setdefault('bitrates', {})[fmt] = \
                 settings.get('dsd_bitrate', 256)
         log(f'transcode {md5[:8]} start format={fmt} '
-            f"bitrate={settings['bitrates'].get(fmt, settings['bitrate'])}k")
+            f"bitrate={settings['bitrates'].get(fmt, settings['bitrate'])}k "
+            f"range={handler.headers.get('Range')!r} "
+            f"ua={handler.headers.get('User-Agent')!r} "
+            f"transferMode="
+            f"{handler.headers.get('transferMode.dlna.org')!r} "
+            f"getcontentFeatures="
+            f"{handler.headers.get('getcontentFeatures.dlna.org')!r}")
         cache_path = None
         if fmt in ('flac', 'wav', 'dop'):
             cache_dir = os.path.join(
@@ -5898,20 +6505,82 @@ class Proxy:
                 '.cache', 'kodi-dlna-proxy', 'transcode')
             os.makedirs(cache_dir, exist_ok=True)
             cache_path = os.path.join(
-                cache_dir, f'{md5}-{fmt}')
-            if os.path.exists(cache_path):
-                mime = {'flac': 'audio/x-flac',
-                        'wav': 'audio/wav',
-                        'dop': 'audio/wav'}[fmt]
-                try:
-                    sent = self._serve_cached_file(
-                        handler, cache_path, mime)
-                except (BrokenPipeError,
-                        ConnectionResetError):
-                    sent = 0
-                log(f'transcode {md5[:8]} cache '
-                    f'done bytes={sent}')
-                return
+                cache_dir,
+                f'{md5}-{fmt}'
+                + ('-r3' if fmt == 'dop' else ''))
+            mime = {'flac': 'audio/x-flac',
+                    'wav': 'audio/wav',
+                    'dop': 'audio/wav'}[fmt]
+            if not os.path.exists(cache_path):
+                with self.transcode_convert_locks_lock:
+                    job = self.transcode_jobs.get(
+                        cache_path)
+                    if job is None or \
+                            job['done'].is_set():
+                        job = {
+                            'done': threading.Event(),
+                            'total': None,
+                            'ok': False,
+                            'md5': md5,
+                            'fmt': fmt,
+                            'upstream_path': upstream_path,
+                        }
+                        self.transcode_jobs[
+                            cache_path] = job
+
+                        def run(job=job):
+                            try:
+                                job['ok'] = \
+                                    self._convert_to_cache(
+                                        handler, md5,
+                                        upstream_path,
+                                        fmt, cache_path,
+                                        job=job)
+                            finally:
+                                job['done'].set()
+
+                        threading.Thread(
+                            target=run,
+                            daemon=True).start()
+                # Wait briefly for the known total
+                # (WAV/DoP) so the reply can start
+                # while conversion continues.
+                deadline = time.perf_counter() + 15
+                while job['total'] is None and \
+                        not job['done'].is_set() and \
+                        time.perf_counter() < deadline:
+                    time.sleep(0.05)
+                if job['total'] is not None and \
+                        not os.path.exists(cache_path):
+                    try:
+                        sent = self._serve_growing_file(
+                            handler, job, cache_path,
+                            mime, job['total'])
+                    except (BrokenPipeError,
+                            ConnectionResetError):
+                        sent = 0
+                    log(f'transcode {md5[:8]} growing '
+                        f'done bytes={sent}')
+                    return
+                job['done'].wait()
+                if not os.path.exists(cache_path):
+                    handler.send_body(
+                        b'conversion failed\n',
+                        'text/plain', status=502)
+                    return
+            try:
+                os.utime(cache_path, None)
+            except OSError:
+                pass
+            try:
+                sent = self._serve_cached_file(
+                    handler, cache_path, mime)
+            except (BrokenPipeError,
+                    ConnectionResetError):
+                sent = 0
+            log(f'transcode {md5[:8]} cache '
+                f'done bytes={sent}')
+            return
         try:
             conn, resp = self._media_attempt(
                 handler, upstream_path, strip_range=True)
@@ -6112,19 +6781,42 @@ class Proxy:
         handler.send_header('Content-Type', mime)
         handler.send_header('Connection', 'close')
         handler.send_header('Accept-Ranges', 'none')
-        handler.send_header('transferMode.dlna.org',
-                            'Streaming')
-        handler.send_header(
-            'contentFeatures.dlna.org',
-            'DLNA.ORG_OP=01;DLNA.ORG_CI=0;'
-            'DLNA.ORG_FLAGS=01700000000000000000000000000000')
+        if fmt in ('aac', 'mp3', 'flac', 'wav', 'dop',
+                   'dsd'):
+            handler.send_header(
+                'transferMode.dlna.org', 'Streaming')
+            handler.send_header(
+                'contentFeatures.dlna.org',
+                'DLNA.ORG_OP=01;DLNA.ORG_CI=0;'
+                'DLNA.ORG_FLAGS='
+                '01700000000000000000000000000000')
         handler.close_connection = True
         handler.end_headers()
         sent = 0
         try:
             if handler.command != 'HEAD':
                 if fmt == 'flac':
-                    chunks = self._flac_maxlen(proc.stdout)
+                    flac_total = None
+                    if head[:4] == b'DSD ':
+                        _pos = 0
+                        while _pos + 12 <= len(head):
+                            _cid = head[_pos:_pos + 4]
+                            _size = int.from_bytes(
+                                head[_pos + 4:_pos + 12],
+                                'little')
+                            if _cid == b'fmt ':
+                                _samples = int.from_bytes(
+                                    head[_pos + 36:
+                                         _pos + 44],
+                                    'little')
+                                # DSD64 -> 88.2kHz PCM
+                                flac_total = _samples // 32
+                            if _cid == b'data' or _size < 12:
+                                break
+                            _pos += _size
+                    chunks = self._flac_maxlen(
+                        proc.stdout,
+                        total_samples=flac_total)
                 elif fmt in ('dop', 'dsd'):
                     chunks = self._dsd_transform(
                         proc.stdout, fmt)
@@ -6137,6 +6829,7 @@ class Proxy:
                         cache_path + '.tmp', 'wb')
                 try:
                     client_gone = False
+                    completed = False
                     for chunk in chunks:
                         if cache_fh:
                             cache_fh.write(chunk)
@@ -6150,10 +6843,12 @@ class Proxy:
                                     ConnectionResetError):
                                 client_gone = True
                                 break
+                    else:
+                        completed = True
                 finally:
                     if cache_fh:
                         cache_fh.close()
-                        if sent > 1000000:
+                        if completed and sent > 1000000:
                             os.replace(
                                 cache_path + '.tmp',
                                 cache_path)
@@ -7753,8 +8448,8 @@ input[type=number]{width:100%;box-sizing:border-box}
 <select id="dsdBitrate" onchange="saveTranscode()"><option value="128">128kbps</option><option value="192">192kbps</option><option value="256">256kbps</option><option value="320">320kbps</option></select></p>
 <p class="note">有効にすると、標準サーバーからDSF音源だけが選択した形式に変換されて転送されます。DSD／DoP非対応の端末で再生する場合に使います。他の音源はそのまま転送されます。</p>
 <div style="border:1px solid #a33;padding:8px;margin:8px 0">
-<p><label>実験機能（DSF変換） <select id="dsdExperimental" onchange="$('dsdFormat').disabled=!!this.value;$('dsdBitrate').disabled=!!this.value;$('dsdFormat').style.textDecoration=this.value?'line-through':'';$('dsdBitrate').style.textDecoration=this.value?'line-through':'';saveTranscode()"><option value="">無効</option><option value="flac">FLAC</option><option value="wav">WAV</option><option value="dop">Bitstream DSD (DoP)</option></select></label></p>
-<p class="note">注意：Pi 3では機能せず、過負荷やOSクラッシュが発生したため、通常は無効にしてください。Pi 4以上の環境で検証する場合のみ有効にしてください。有効にすると、上のDSF変換形式より優先されます。</p>
+<p><label>実験機能（DSF変換） <select id="dsdExperimental" onchange="$('dsdFormat').disabled=!!this.value;$('dsdBitrate').disabled=!!this.value;$('dsdFormat').style.textDecoration=this.value?'line-through':'';$('dsdBitrate').style.textDecoration=this.value?'line-through':'';saveTranscode()"><option value="">無効</option><option value="flac">FLAC</option><option value="wav">WAV（推奨）</option><option value="dop">Bitstream DSD (DoP)</option></select></label></p>
+<p class="note">注意：変換結果はキャッシュ（上限500MB、古いものから削除）に保存され、1曲で数十〜数百MBを使います。初回再生時は変換待ちのため、クライアントによっては一度スキップして再試行で再生される場合があります。Pi 3では変換に時間がかかり負荷も高く、性能限界のためスキップする場合があるため、通常は無効にしてください。使う場合はWAVが推奨です。DoPはDoP対応機器向けです。スマートフォン等のローカル再生では通常のWAVとして再生され、ノイズ混じりで音が小さくなります。有効にすると、上のDSF変換形式より優先されます。</p>
 </div>
 <p class="note">サーバー名とアイコンは形式ごとに変更できます。空欄の場合は標準サーバーの名前・アイコンに形式名を付けたものになります。</p>
 </div>
@@ -10234,7 +10929,8 @@ class Handler(BaseHTTPRequestHandler):
             rest = path[len('/transcode-media'):]
             fmt = None
             m = re.match(r'/([a-z0-9]+)(/.*)', rest)
-            if m and m.group(1) in TRANSCODE_UUIDS:
+            if m and m.group(1) in ('aac', 'mp3', 'flac',
+                                    'wav', 'dop', 'dsd'):
                 fmt, rest = m.group(1), m.group(2)
             match = MEDIA_MD5_RE.match(rest)
             if match:
