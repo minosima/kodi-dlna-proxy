@@ -87,7 +87,7 @@ CD_TYPE = 'urn:schemas-upnp-org:service:ContentDirectory:1'
 CM_TYPE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 MS_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
 DIDL_NS = 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/'
-VERSION = '0.29.47'
+VERSION = '0.29.49'
 SERVER_ID = f'Linux UPnP/1.0 kodi-dlna-proxy/{VERSION}'
 # v0.24.2: per-folder switch for path-judged
 # years: split into '(path)' folders (default,
@@ -2354,7 +2354,7 @@ class Proxy:
                 'dsd_bitrate', 256),
             'dsd_format': (self.config.get('dsd_format')
                            if self.config.get('dsd_format')
-                           in ('flac', 'wav', 'aac', 'mp3', 'dop')
+                           in ('flac', 'wav', 'wav441', 'wav4416', 'wavraw', 'aac', 'mp3', 'dop')
                            else 'aac'),
             'names': dict(self.config.get(
                 'transcode_names') or {}),
@@ -2406,7 +2406,7 @@ class Proxy:
                     data['dsd_bitrate']
             if (data or {}).get(
                     'dsd_experimental') in (
-                    '', 'flac', 'wav', 'dop'):
+                    '', 'flac', 'wav', 'wav441', 'wav4416', 'wavraw', 'dop'):
                 self.config['dsd_experimental'] = \
                     data['dsd_experimental']
             names = (data or {}).get('names')
@@ -5519,6 +5519,8 @@ class Proxy:
             settings = dict(settings, format=fmt)
             mime = {'aac': 'audio/mp4', 'mp3': 'audio/mpeg',
                     'flac': 'audio/x-flac', 'wav': 'audio/wav',
+                    'wav441': 'audio/wav', 'wav4416': 'audio/wav',
+                    'wavraw': 'audio/wav',
                     'dop': 'audio/wav',
                     'dsd': 'audio/x-dsf',
                     'dsdpcm': 'audio/x-flac'}[fmt]
@@ -5586,6 +5588,12 @@ class Proxy:
                     fmt = settings['format']
                     if transcode_dsd and fmt == 'dop':
                         text = '[DoP 176.4kHz/24bit]'
+                    elif transcode_dsd and fmt == 'wav441':
+                        text = f'[WAV {rate}/24bit]'
+                    elif transcode_dsd and fmt == 'wav4416':
+                        text = f'[WAV {rate}/16bit]'
+                    elif transcode_dsd and fmt == 'wavraw':
+                        text = '[WAV 無変換]'
                     elif transcode_dsd and fmt in (
                             'flac', 'wav'):
                         text = (f"[{fmt.upper()} "
@@ -6064,9 +6072,17 @@ class Proxy:
                 frames = dsf['samples'] // 16
                 job['total'] = 44 + frames * \
                     dsf['channels'] * 3
-            elif fmt == 'wav':
-                frames = dsf['samples'] // 32
-                data_size = frames * dsf['channels'] * 3
+            elif fmt in ('wav', 'wav441', 'wav4416'):
+                if fmt == 'wav':
+                    wav_rate = 88200
+                    divisor = 32
+                else:
+                    wav_rate = 48000 if dsf['rate'] % 48000 == 0 \
+                        else 44100
+                    divisor = max(1, dsf['rate'] // wav_rate)
+                bps = 2 if fmt == 'wav4416' else 3
+                frames = dsf['samples'] // divisor
+                data_size = frames * dsf['channels'] * bps
                 job['total'] = 44 + data_size
                 import struct as _struct
                 wav_header = (
@@ -6074,9 +6090,9 @@ class Proxy:
                         '<I', 36 + data_size)
                     + b'WAVEfmt ' + _struct.pack(
                         '<IHHIIHH', 16, 1,
-                        dsf['channels'], 88200,
-                        88200 * dsf['channels'] * 3,
-                        dsf['channels'] * 3, 24)
+                        dsf['channels'], wav_rate,
+                        wav_rate * dsf['channels'] * bps,
+                        dsf['channels'] * bps, bps * 8)
                     + b'data' + _struct.pack(
                         '<I', data_size))
         tmp_path = cache_path + '.tmp'
@@ -6101,7 +6117,13 @@ class Proxy:
                 if head[:4] == b'DSD ' or \
                         upstream_path.lower().endswith(
                             ('.dsf', '.dff')):
-                    rate = 88200
+                    if fmt in ('wav441', 'wav4416') and dsf:
+                        rate = 48000 if dsf['rate'] % 48000 == 0 \
+                            else 44100
+                    elif fmt in ('wav441', 'wav4416'):
+                        rate = 44100
+                    else:
+                        rate = 88200
                 base = ['ffmpeg', '-v', 'error',
                         '-probesize', '32768',
                         '-analyzeduration', '0',
@@ -6112,11 +6134,15 @@ class Proxy:
                                   '-ar', str(rate),
                                   '-flush_packets', '1',
                                   '-f', 'flac', 'pipe:1']
-                elif fmt == 'wav':
-                    cmd = base + ['-c:a', 'pcm_s24le',
+                elif fmt in ('wav', 'wav441', 'wav4416'):
+                    codec = 'pcm_s16le' if fmt == 'wav4416' \
+                        else 'pcm_s24le'
+                    rawfmt = 's16le' if fmt == 'wav4416' \
+                        else 's24le'
+                    cmd = base + ['-c:a', codec,
                                   '-ar', str(rate),
                                   '-f',
-                                  's24le' if wav_header
+                                  rawfmt if wav_header
                                   else 'wav',
                                   'pipe:1']
                 else:
@@ -6188,7 +6214,7 @@ class Proxy:
                     raise OSError('ffmpeg failed')
             if written <= 0:
                 raise OSError('empty conversion')
-            if fmt == 'wav':
+            if fmt in ('wav', 'wav441', 'wav4416'):
                 self._patch_wav_sizes(tmp_path)
             os.replace(tmp_path, cache_path)
             self._evict_transcode_cache(
@@ -6235,7 +6261,7 @@ class Proxy:
         the client does not wait for full conversion.
         """
         fmt = job.get('fmt')
-        if fmt not in ('wav', 'dop') or start < 44:
+        if fmt not in ('wav', 'wav441', 'wav4416', 'dop') or start < 44:
             return None
         upstream_path = job.get('upstream_path')
         head = self._fetch_upstream_range(
@@ -6265,18 +6291,27 @@ class Proxy:
         if fmt_chunk is None or data_start is None:
             return None
         channels = dsf['channels']
-        frame_bytes = channels * 3
+        frame_bytes = channels * (2 if fmt == 'wav4416' else 3)
         # PCM frames in the output WAV/DoP file.
         first_frame = (start - 44) // frame_bytes
         last_frame = (end - 44) // frame_bytes
         # DSD samples per output frame: WAV 32, DoP 16.
-        per_frame = 32 if fmt == 'wav' else 16
+        if fmt in ('wav441', 'wav4416'):
+            out_rate = 48000 if dsf['rate'] % 48000 == 0 \
+                else 44100
+            per_frame = max(1, dsf['rate'] // out_rate)
+        elif fmt == 'wav':
+            out_rate = 88200
+            per_frame = 32
+        else:
+            out_rate = 176400
+            per_frame = 16
         # DSF blocks: 4096 bytes per channel,
         # 32768 DSD samples per block.
         samples_per_block = 32768
         target_block = (first_frame * per_frame) // \
             samples_per_block
-        warmup = 32 if fmt == 'wav' else 0
+        warmup = 32 if fmt in ('wav', 'wav441', 'wav4416') else 0
         seg_block = max(0, target_block - warmup)
         total_blocks = (dsf['samples'] +
                         samples_per_block - 1) // \
@@ -6340,8 +6375,13 @@ class Proxy:
                  '-probesize', '32768',
                  '-analyzeduration', '0',
                  '-i', 'pipe:0', '-vn',
-                 '-c:a', 'pcm_s24le', '-ar', '88200',
-                 '-f', 's24le', 'pipe:1'],
+                 '-c:a',
+                 'pcm_s16le' if fmt == 'wav4416'
+                 else 'pcm_s24le',
+                 '-ar', str(out_rate),
+                 '-f',
+                 's16le' if fmt == 'wav4416' else 's24le',
+                 'pipe:1'],
                 input=dsf_bytes,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, timeout=60)
@@ -6484,6 +6524,7 @@ class Proxy:
                               upstream_path, fmt=None):
         settings = self.transcode_settings()
         fmt = fmt if fmt in ('aac', 'mp3', 'flac', 'wav',
+                             'wav441', 'wav4416', 'wavraw',
                              'dop', 'dsd') else \
             settings['format']
         if upstream_path.lower().endswith(
@@ -6498,8 +6539,14 @@ class Proxy:
             f"{handler.headers.get('transferMode.dlna.org')!r} "
             f"getcontentFeatures="
             f"{handler.headers.get('getcontentFeatures.dlna.org')!r}")
+        if fmt == 'wavraw':
+            # Pass the DSF through unchanged, labelled
+            # as WAV, for hardware that may accept it.
+            return self.serve_media(
+                handler, md5, media_path=upstream_path,
+                mime_override='audio/wav')
         cache_path = None
-        if fmt in ('flac', 'wav', 'dop'):
+        if fmt in ('flac', 'wav', 'wav441', 'wav4416', 'dop'):
             cache_dir = os.path.join(
                 os.path.expanduser('~'),
                 '.cache', 'kodi-dlna-proxy', 'transcode')
@@ -6510,6 +6557,8 @@ class Proxy:
                 + ('-r3' if fmt == 'dop' else ''))
             mime = {'flac': 'audio/x-flac',
                     'wav': 'audio/wav',
+                    'wav441': 'audio/wav',
+                    'wav4416': 'audio/wav',
                     'dop': 'audio/wav'}[fmt]
             if not os.path.exists(cache_path):
                 with self.transcode_convert_locks_lock:
@@ -6689,6 +6738,9 @@ class Proxy:
             return
         mime = {'aac': 'audio/aac', 'mp3': 'audio/mpeg',
                 'flac': 'audio/x-flac', 'wav': 'audio/wav',
+                'wav441': 'audio/wav',
+                'wav4416': 'audio/wav',
+                'wavraw': 'audio/wav',
                 'dop': 'audio/wav',
                 'dsd': 'audio/x-dsf'}[fmt]
         base = ['ffmpeg', '-v', 'error',
@@ -6717,12 +6769,21 @@ class Proxy:
                           '-ar', str(rate),
                           '-flush_packets', '1',
                           '-f', 'flac', 'pipe:1']
-        elif fmt == 'wav':
+        elif fmt in ('wav', 'wav441', 'wav4416'):
             rate = source_rate or 48000
+            dsf_head = self._dsf_fmt(head)
             if head[:4] == b'DSD ' or upstream_path.lower(
             ).endswith(('.dsf', '.dff')):
-                rate = 88200
-            cmd = base + ['-c:a', 'pcm_s24le',
+                if fmt in ('wav441', 'wav4416') and dsf_head:
+                    rate = 48000 if dsf_head['rate'] % 48000 == 0 \
+                        else 44100
+                elif fmt in ('wav441', 'wav4416'):
+                    rate = 44100
+                else:
+                    rate = 88200
+            cmd = base + ['-c:a',
+                          'pcm_s16le' if fmt == 'wav4416'
+                          else 'pcm_s24le',
                           '-ar', str(rate),
                           '-f', 'wav', 'pipe:1']
         else:
@@ -6781,7 +6842,8 @@ class Proxy:
         handler.send_header('Content-Type', mime)
         handler.send_header('Connection', 'close')
         handler.send_header('Accept-Ranges', 'none')
-        if fmt in ('aac', 'mp3', 'flac', 'wav', 'dop',
+        if fmt in ('aac', 'mp3', 'flac', 'wav', 'wav441',
+                   'wav4416', 'wavraw', 'dop',
                    'dsd'):
             handler.send_header(
                 'transferMode.dlna.org', 'Streaming')
@@ -6871,7 +6933,9 @@ class Proxy:
                 pass
         log(f'transcode {md5[:8]} done bytes={sent}')
 
-    def serve_media(self, handler, md5):
+    def serve_media(self, handler, md5,
+                    media_path=None,
+                    mime_override=None):
         """Stream a media URL from Kodi, warming its map entry on 404."""
         t0 = time.perf_counter()
         warmed = False
@@ -6881,7 +6945,8 @@ class Proxy:
             f'range={"yes" if handler.headers.get("Range") else "no"}')
         try:
             try:
-                conn, resp = self._media_attempt(handler)
+                conn, resp = self._media_attempt(
+                    handler, media_path)
             except OSError:
                 if self.upstream.fixed or not self.upstream.rediscover():
                     raise
@@ -6932,7 +6997,8 @@ class Proxy:
                     conn, resp = self._media_attempt(
                         handler, retry_path)
                 else:
-                    conn, resp = self._media_attempt(handler)
+                    conn, resp = self._media_attempt(
+                        handler, media_path)
         except Exception as exc:
             log(f'media {md5[:8]} failed: {exc}')
             handler.send_body(b'upstream error\n', 'text/plain',
@@ -6947,6 +7013,9 @@ class Proxy:
                 continue
             if name.lower() == 'content-length':
                 has_length = True
+            if mime_override and \
+                    name.lower() == 'content-type':
+                value = mime_override
             handler.send_header(name, value)
         if not has_length:
             handler.send_header('Connection', 'close')
@@ -8448,8 +8517,8 @@ input[type=number]{width:100%;box-sizing:border-box}
 <select id="dsdBitrate" onchange="saveTranscode()"><option value="128">128kbps</option><option value="192">192kbps</option><option value="256">256kbps</option><option value="320">320kbps</option></select></p>
 <p class="note">有効にすると、標準サーバーからDSF音源だけが選択した形式に変換されて転送されます。DSD／DoP非対応の端末で再生する場合に使います。他の音源はそのまま転送されます。</p>
 <div style="border:1px solid #a33;padding:8px;margin:8px 0">
-<p><label>実験機能（DSF変換） <select id="dsdExperimental" onchange="$('dsdFormat').disabled=!!this.value;$('dsdBitrate').disabled=!!this.value;$('dsdFormat').style.textDecoration=this.value?'line-through':'';$('dsdBitrate').style.textDecoration=this.value?'line-through':'';saveTranscode()"><option value="">無効</option><option value="flac">FLAC</option><option value="wav">WAV（推奨）</option><option value="dop">Bitstream DSD (DoP)</option></select></label></p>
-<p class="note">注意：変換結果はキャッシュ（上限500MB、古いものから削除）に保存され、1曲で数十〜数百MBを使います。初回再生時は変換待ちのため、クライアントによっては一度スキップして再試行で再生される場合があります。Pi 3では変換に時間がかかり負荷も高く、性能限界のためスキップする場合があるため、通常は無効にしてください。使う場合はWAVが推奨です。DoPはDoP対応機器向けです。スマートフォン等のローカル再生では通常のWAVとして再生され、ノイズ混じりで音が小さくなります。有効にすると、上のDSF変換形式より優先されます。</p>
+<p><label>実験機能（DSF変換） <select id="dsdExperimental" onchange="$('dsdFormat').disabled=!!this.value;$('dsdBitrate').disabled=!!this.value;$('dsdFormat').style.textDecoration=this.value?'line-through':'';$('dsdBitrate').style.textDecoration=this.value?'line-through':'';saveTranscode()"><option value="">無効</option><option value="flac">FLAC</option><option value="wav">WAV 88.2kHz/24bit</option><option value="wav441">WAV 44.1/48kHz/24bit（軽量）</option><option value="wav4416">WAV 44.1/48kHz/16bit（最軽量）</option><option value="wavraw">WAV 無変換（DSFそのまま）</option><option value="dop">Bitstream DSD (DoP)</option></select></label></p>
+<p class="note">注意：変換結果はキャッシュ（上限500MB、古いものから削除）に保存され、1曲で数十〜数百MBを使います。初回再生時は変換待ちのため、クライアントによっては一度スキップして再試行で再生される場合があります。Pi 3では変換に時間がかかり負荷も高く、性能限界のためスキップする場合があるため、通常は無効にしてください。使う場合はWAVが推奨で、44.1/48kHz変換は系統に合わせて変換され、データ量が半分以下になり軽量です。無変換はDSFを変換せずWAVとしてそのまま渡します。DoPはDoP対応機器向けです。スマートフォン等のローカル再生では通常のWAVとして再生され、ノイズ混じりで音が小さくなります。有効にすると、上のDSF変換形式より優先されます。</p>
 </div>
 <p class="note">サーバー名とアイコンは形式ごとに変更できます。空欄の場合は標準サーバーの名前・アイコンに形式名を付けたものになります。</p>
 </div>
@@ -10930,7 +10999,8 @@ class Handler(BaseHTTPRequestHandler):
             fmt = None
             m = re.match(r'/([a-z0-9]+)(/.*)', rest)
             if m and m.group(1) in ('aac', 'mp3', 'flac',
-                                    'wav', 'dop', 'dsd'):
+                                    'wav', 'wav441', 'wav4416',
+                                    'wavraw', 'dop', 'dsd'):
                 fmt, rest = m.group(1), m.group(2)
             match = MEDIA_MD5_RE.match(rest)
             if match:
